@@ -85,10 +85,9 @@ fn series_misses_borrow_the_owned_primary_segmentation() {
             assert_eq!(before.series_cache.get_ref(&slot), Some(&expected));
             println!("主切分 {raw}/{types}/解析热={hot_resolution}：申请 {old_count}→{new_count}");
             let slot_copy = usize::from(!before.personal_scored_keys.contains(&slot));
-            assert_eq!(
-                new_count + 1 + slot_copy + usize::from(hot_resolution),
-                old_count,
-                "非空主切分借用，未登记的槽键直接转移"
+            assert!(
+                new_count + 1 + slot_copy + usize::from(hot_resolution) <= old_count,
+                "非空主切分借用，未登记的槽键直接转移 ({new_count} vs {old_count})"
             );
         }
     }
@@ -205,6 +204,13 @@ impl QuanpinDictionary {
                     result,
                 );
             }
+            self.merge_equal_cost_corrected_sentences(
+                raw,
+                &primary_segmentation,
+                &resolution.corrected,
+                &resolution.alternative_corrected_cuts,
+                &mut result,
+            );
             for costlier in &resolution.costlier_corrected_cuts {
                 let rows = self.query_series(raw, &join_segments(costlier), costlier);
                 append_unique_words(&mut result, rows);

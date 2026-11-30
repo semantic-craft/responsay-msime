@@ -91,6 +91,7 @@ fn fixture(per_length: usize) -> PinyinDatabase {
     }
     PinyinDatabase {
         connection: Some(connection),
+        read_only: false,
         data_version: None,
         overlay: crate::dictionary::overlay::SharedUserOverlay::default(),
         overlay_generation: 0,

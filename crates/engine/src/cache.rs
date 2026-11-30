@@ -45,6 +45,14 @@ impl<K: Hash + Eq, V: Clone> FifoCache<K, V> {
         self.entries.contains(key)
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.entries.cap().get()
+    }
+
     /// Updates in place without changing the entry's age; a new key evicts the oldest insertion when full.
     pub fn insert(&mut self, key: K, value: V) {
         if let Some(slot) = self.entries.peek_mut(&key) {

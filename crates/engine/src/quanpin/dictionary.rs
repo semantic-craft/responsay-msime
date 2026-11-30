@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, RwLockReadGuard};
@@ -16,6 +16,7 @@ use crate::dictionary::overlay::SharedUserOverlay;
 use crate::dictionary::pinyin::{PinyinDatabase, INSERTED_WEIGHT};
 use crate::dictionary::DictRow;
 use crate::error::{EngineError, Result};
+use crate::format::quanpin_table;
 use crate::ime::online_batch::{
     replace_cached_online_candidate_batch, replace_online_candidate_batch,
 };
@@ -42,8 +43,9 @@ use crate::pinyin::segment::{
     cut_pinyin_by_mode, is_complete_pinyin_input, join_segments, split_segments, CutMode,
 };
 use crate::pinyin::syllables::{
-    canonical_intact_piece, has_only_complete_pinyin_segments, is_intact, is_prefix,
-    normalize_umlaut_aliases, sparse_pinyin_fallback_segments, MAX_SYLLABLE_LENGTH,
+    canonical_intact_piece, canonical_lattice_syllable, has_only_complete_pinyin_segments,
+    intact_pinyin_set, is_intact, is_prefix, normalize_umlaut_aliases,
+    sparse_pinyin_fallback_segments, MAX_SYLLABLE_LENGTH,
 };
 use crate::pinyin::typos::keys_adjacent;
 use crate::shared_string::SharedString;
@@ -105,6 +107,7 @@ const FUZZY_ROW_LIMIT: usize = 128;
 // k-best 纠错切分去掉主切分后最多 8 条，再加上完整音节图最多 32 条。
 const ALTERNATIVE_SEGMENTATION_SEEN_CAPACITY: usize =
     AUTOCORRECT_CUT_KBEST - 1 + SYLLABLE_GRAPH_PATH_LIMIT;
+const MAX_EQUAL_COST_CORRECTED_LATTICE_CUTS: usize = 8;
 /// 纠错整句扣掉罚分后每处纠错比字面整句高出这么多，就坐第一条整句后面（第二位），不再排到整句块之后。胜过得更多的（`typo_lead_margin`，50）坐首位。整句块有好几条读法，块后的纠错句在手机候选栏上常常看不到：xianziawodayoduanhua 的「现在我打一段话」高出字面整句很多，却排在三条不成句的读法后面。罚分折扣 0.25（`QUANPIN_TYPO_PENALTY_SCALE`）下，10396 条原句里出纠错整句的 702 条、每处高出的中位数 4.4，超过 20 的 38 条，其中字面整句本来就是原句的只有 2 条（坐第二位不动首选，只把第二条字面读法往后挪一格）；1812 条合法拼音打错集里超过 20 的 503 条。
 pub const TYPO_SECOND_SEAT_MARGIN: f64 = 20.0;
 const QUANPIN_TOUCH_LEAD_MARGIN: f64 = 12.0 * QUANPIN_TYPO_PENALTY_SCALE;
@@ -264,8 +267,8 @@ pub struct QuanpinDictionary {
     fuzzy_row_cache: FifoCache<u64, CachedFuzzyRows>,
     /// 上面四个行缓存填入时的 `PRAGMA data_version`。它们只存词典行，随其他缓存一起清空；此外每次真正计算一个查询前都对一次版本，别的连接写过词典就先清掉，所以命中的行永远和此刻直接查库一样，不会像 `cache` 那样等到下次 `reset_cache_if_database_changed` 才更新。
     row_cache_version: Option<i64>,
-    /// `RowCacheBatch` 存活期间为当前这段读事务开始的时刻：版本在这段开始时对过，段内的查询不再逐条对；一段超过 `ROW_CACHE_BATCH_SPAN` 就提交、重开并重新对版本。
-    row_cache_batch: Option<Instant>,
+    /// `RowCacheBatch` 存活期间为当前这段读事务开始的时刻及是否已核对过版本：版本在首次真正查库时对过一次后，段内的查询不再逐条对；一段超过 `ROW_CACHE_BATCH_SPAN` 就提交、重开并重新对版本。
+    row_cache_batch: Option<(Instant, bool)>,
     /// 词网格解码查二元分的备忘，跨查询保留；表不变它就一直有效，见 `BigramMemo`。
     bigram_memo: RefCell<BigramMemo>,
     /// 整句解码结果，键见 `sentence_decode_key`。解码只取决于音节、词典行、n 元表、个人模型和整句选项：词典行变了随行缓存清空，个人模型按条目记的版本核对，整句选项和纠错资料变了在各自的 setter 里清空。
@@ -1061,20 +1064,30 @@ impl QuanpinDictionary {
         self.row_cache_batch = None;
         self.database.begin_read();
         self.validate_row_caches();
-        self.row_cache_batch = Some(Instant::now());
+        self.row_cache_batch = Some((Instant::now(), true));
+        RowCacheBatch { dictionary: self }
+    }
+
+    /// 延迟核对版本的读事务批：供全拼单次查询使用，热命中 `series_cache` 时不触发 `PRAGMA data_version`，未命中时首次 `validate_row_caches` 核对一次并共用同一只读快照。
+    pub(crate) fn deferred_row_cache_batch(&mut self) -> RowCacheBatch<'_> {
+        self.row_cache_batch = None;
+        self.database.begin_read();
+        self.row_cache_batch = Some((Instant::now(), false));
         RowCacheBatch { dictionary: self }
     }
 
     /// 只读当前版本号，不改 `database_changed` 记下的那份，所以其他缓存何时重置和以前完全一样。读不到版本（词典没打开或读取失败）时每次都清空，等于不缓存。
     fn validate_row_caches(&mut self) {
-        if let Some(started) = self.row_cache_batch {
-            if started.elapsed() < ROW_CACHE_BATCH_SPAN {
+        if let Some((started, validated)) = self.row_cache_batch {
+            if validated && started.elapsed() < ROW_CACHE_BATCH_SPAN {
                 return;
             }
-            // 这一段读事务够长了，让别的连接有机会提交，再从新快照接着读。
-            self.database.end_read();
-            self.database.begin_read();
-            self.row_cache_batch = Some(Instant::now());
+            if validated {
+                // 这一段读事务够长了，让别的连接有机会提交，再从新快照接着读。
+                self.database.end_read();
+                self.database.begin_read();
+            }
+            self.row_cache_batch = Some((Instant::now(), true));
         }
         let version = self.database.data_version();
         if version.is_none() || version != self.row_cache_version {
@@ -1236,10 +1249,36 @@ impl QuanpinDictionary {
                     result,
                 );
             }
-            // Costlier readings go below the whole primary tier, so a frequent dearer correction (gau -> gai, weight 13) never precedes the cheaper one (gau -> gua, weight 10).
-            for costlier in &resolution.costlier_corrected_cuts {
-                let rows = self.query_series(raw, &join_segments(costlier), costlier);
-                append_unique_words(&mut result, rows);
+            // Equal-cost complete-syllable corrected cuts compete cleanly on actual lattice score without incumbency bias.
+            self.merge_equal_cost_corrected_sentences(
+                raw,
+                primary_segmentation,
+                &resolution.corrected,
+                &resolution.alternative_corrected_cuts,
+                &mut result,
+            );
+            // Costlier readings go below the whole primary tier, so a frequent dearer correction (gau -> gai, weight 13) never precedes the cheaper one (gau -> gua, weight 10). Keep their prefix dictionary lookups without triggering redundant longer-phrase, lattice, or typo-edge searches.
+            if !resolution.costlier_corrected_cuts.is_empty() {
+                let mut queried_prefixes = resolution
+                    .costlier_corrected_cuts
+                    .iter()
+                    .any(|cut| cut.len() > 1)
+                    .then(|| {
+                        let mut set = HashSet::with_capacity(resolution.corrected.len());
+                        for count in 1..=resolution.corrected.len() {
+                            set.insert(join_segments(&resolution.corrected[..count]));
+                        }
+                        set
+                    });
+                for costlier in &resolution.costlier_corrected_cuts {
+                    let rows = self.query_costlier_cut(
+                        raw,
+                        &join_segments(costlier),
+                        costlier,
+                        queried_prefixes.as_mut(),
+                    );
+                    append_unique_words(&mut result, rows);
+                }
             }
             // 全辅音输入是简拼：字面简拼读满全部按键的多字词条排到纠错读法前面，打头的纠错候选最多退到首页最后一个座位，首位永远不让给它（#9903）。
             lead_literal_abbreviation_phrases(&mut result, raw, self.abbreviation_kept_seat());
@@ -1586,6 +1625,104 @@ impl QuanpinDictionary {
     }
 
     /// `merge_alternative_segmentations` 的完整词查询部分，升位与合并规则在 `series`。
+    fn merge_equal_cost_corrected_sentences(
+        &mut self,
+        raw: &str,
+        primary_segmentation: &str,
+        primary_segments: &[String],
+        alternative_corrected_cuts: &[Vec<String>],
+        result: &mut Vec<WordItem>,
+    ) {
+        let has_collocation =
+            self.collocation_db.is_some() && self.sentence_association.collocation_weight != 0.0;
+        let include_collocation_best =
+            self.sentence_association.collocation_rerank && has_collocation;
+        if (!self.sentence_association.word_lattice
+            && self.rerankers.is_empty()
+            && !include_collocation_best)
+            || primary_segments.len() < 2
+            || !has_only_complete_pinyin_segments(primary_segments)
+            || alternative_corrected_cuts.is_empty()
+        {
+            return;
+        }
+        let eligible_cuts: Vec<(&[String], String)> = alternative_corrected_cuts
+            .iter()
+            .filter(|cut| {
+                cut.len() == primary_segments.len() && has_only_complete_pinyin_segments(cut)
+            })
+            .take(MAX_EQUAL_COST_CORRECTED_LATTICE_CUTS)
+            .map(|cut| (cut.as_slice(), join_segments(cut)))
+            .collect();
+        if eligible_cuts.is_empty() {
+            return;
+        }
+        let mut equal_cost_segs: Vec<&str> = Vec::with_capacity(eligible_cuts.len() + 1);
+        equal_cost_segs.push(primary_segmentation);
+        for (_, seg) in &eligible_cuts {
+            equal_cost_segs.push(seg.as_str());
+        }
+
+        let mut extra_sentences: Vec<WordItem> = Vec::new();
+        for (cut, seg) in &eligible_cuts {
+            let mut decoded_rows = Vec::new();
+            self.merge_sentences_with_typos(&mut decoded_rows, raw, seg, cut, false);
+            for row in decoded_rows {
+                if row.source == CandidateSource::Generated
+                    && row.sentence_association
+                    && row.corrected_from.is_empty()
+                {
+                    extra_sentences.push(row);
+                }
+            }
+        }
+        if extra_sentences.is_empty() {
+            return;
+        }
+
+        let is_equal_cost_seg = |seg: &str| equal_cost_segs.iter().any(|&s| s == seg);
+        let dict_prefix_end = result
+            .iter()
+            .take_while(|item| {
+                item.source.is_dictionary()
+                    && !item.fuzzy
+                    && item.corrected_from.is_empty()
+                    && is_equal_cost_seg(&item.canonical_pinyin)
+            })
+            .count();
+
+        let mut sentences = Vec::new();
+        let mut remainder = Vec::with_capacity(result.len().saturating_sub(dict_prefix_end));
+        for item in result.drain(dict_prefix_end..) {
+            if item.source == CandidateSource::Generated
+                && item.sentence_association
+                && item.corrected_from.is_empty()
+                && is_equal_cost_seg(&item.pinyin)
+            {
+                sentences.push(item);
+            } else {
+                remainder.push(item);
+            }
+        }
+        sentences.extend(extra_sentences);
+        sentences.sort_by_key(|item| std::cmp::Reverse(item.weight));
+
+        let mut ranked = Vec::with_capacity(sentences.len());
+        let mut seen_words: HashSet<SharedString> =
+            HashSet::with_capacity(dict_prefix_end + sentences.len());
+        for item in &result[..dict_prefix_end] {
+            seen_words.insert(item.word.clone());
+        }
+        for item in sentences {
+            if seen_words.insert(item.word.clone()) {
+                ranked.push(item);
+            }
+        }
+        remainder.retain(|item| !seen_words.contains(&item.word));
+        result.extend(ranked);
+        result.extend(remainder);
+    }
+
     fn merge_alternative_full(
         &mut self,
         raw: &str,
@@ -1654,6 +1791,37 @@ impl QuanpinDictionary {
         segments: &[String],
     ) -> Vec<WordItem> {
         self.query_series_with_typos(raw, segmentation, segments, true, None)
+    }
+
+    /// 高成本纠错切分只补查其尚未查过的单路径前缀词条，不跑长词补全、整句词网格或二次纠错边。
+    fn query_costlier_cut(
+        &mut self,
+        raw: &str,
+        segmentation: &str,
+        segments: &[String],
+        mut queried_prefixes: Option<&mut HashSet<String>>,
+    ) -> Vec<WordItem> {
+        if segments.is_empty() {
+            return self.query_single_path(raw, segmentation, segments);
+        }
+        let mut result = Vec::new();
+        let prefix_key = series_prefix_key(segmentation, segments);
+        let mut partial_segmentation = prefix_key.as_ref();
+        for count in (1..=segments.len()).rev() {
+            if count < segments.len() {
+                partial_segmentation = partial_segmentation
+                    .rsplit_once('\'')
+                    .map_or("", |(prefix, _)| prefix);
+            }
+            if let Some(prefixes) = queried_prefixes.as_deref_mut() {
+                if !prefixes.insert(partial_segmentation.to_owned()) {
+                    continue;
+                }
+            }
+            let partial = &segments[..count];
+            self.append_single_path(&mut result, raw, partial_segmentation, partial);
+        }
+        result
     }
 
     fn query_series_with_typos(
@@ -1859,11 +2027,6 @@ impl QuanpinDictionary {
         let typo_eligible = include_typos && types & TYPO_EDGE_TYPES != 0 && !raw.contains('\'');
         let tuning = self.touch_tuning;
         let lead_allowed = self.lead_allowed;
-        let touch_sig = if typo_eligible && segments.len() >= 3 {
-            self.touch_signature(raw)
-        } else {
-            None
-        };
         let touched_slice = if typo_eligible && segments.len() >= 3 {
             touch_slice(&self.key_touches, &self.touch_input, raw)
                 .filter(|touches| {
@@ -1871,6 +2034,11 @@ impl QuanpinDictionary {
                         && segments_align_with_raw(raw, segments, touches)
                 })
                 .zip(self.key_geometry.as_deref())
+        } else {
+            None
+        };
+        let touch_sig = if touched_slice.is_some() {
+            self.touch_signature(raw)
         } else {
             None
         };
@@ -1915,13 +2083,18 @@ impl QuanpinDictionary {
         };
         // 模型已按需重载，此刻的版本就是这次解码用的版本。
         let personal_version = personal.version();
+        let decode_types = if typo_eligible { types } else { 0 };
         let decode_key = sentence_decode_key_with_touch(
             segments,
-            types,
+            decode_types,
             typo_eligible,
             options.opens_sentence,
             options.beam_model.map(|model| model.context),
-            touch_sig.as_deref(),
+            if typo_eligible {
+                touch_sig.as_deref()
+            } else {
+                None
+            },
         );
         let cached = self
             .sentence_decode_cache
@@ -2053,12 +2226,13 @@ impl QuanpinDictionary {
         } else {
             (false, false)
         };
-        let neighbor_slip_leads = (touched_slice.is_none() || (lead_allowed && touch_supported))
+        let touch_backed = touched_slice.is_some() && lead_allowed && touch_supported;
+        let neighbor_slip_leads = (touched_slice.is_none() || touch_backed)
             && !raw.is_empty()
             && !raw.contains('\'')
             && at == 0
             && result.first().is_some_and(|literal| {
-                quanpin_neighbor_slip_leads(&self.database, segments, literal, &typo)
+                quanpin_neighbor_slip_leads(&self.database, segments, literal, &typo, touch_backed)
             });
         if confident || neighbor_slip_leads {
             at = 0;
@@ -2503,6 +2677,7 @@ fn cached_lattice_span(
     rows
 }
 
+#[cfg(test)]
 fn ensure_cached_lattice_span(
     database: &PinyinDatabase,
     cache: &mut FifoCache<u64, CachedLatticeSpan>,
@@ -2558,10 +2733,146 @@ fn warm_lattice_span_cache(
     max_phrase_syllables: usize,
 ) {
     let max_len = max_phrase_syllables.max(1);
+    let max_spans = lattice_span_count(syllables.len(), max_len);
+    let may_evict = cache.len().saturating_add(max_spans) > cache.capacity();
+    let mut hits: Vec<u64> = Vec::new();
+    let mut uncached_complete: Vec<(usize, usize, u64, String, String)> = Vec::new();
+    let mut uncached_other: Vec<(usize, usize, u64)> = Vec::new();
+    let intact = intact_pinyin_set();
     for start in 0..syllables.len() {
         for end in start + 1..=syllables.len().min(start + max_len) {
-            ensure_cached_lattice_span(database, cache, &syllables[start..end], span_limit);
+            let span = &syllables[start..end];
+            let hash = lattice_span_cache_hash(span_limit, span);
+            if let Some(cached) = cache.get_ref(&hash) {
+                if lattice_span_cache_key_matches(cached, span_limit, span) {
+                    if may_evict {
+                        hits.push(hash);
+                    }
+                    continue;
+                }
+            }
+            if span_limit > 0 && has_only_complete_pinyin_segments(span) {
+                let mut normalized_ok = true;
+                let mut norm_len = span.len().saturating_sub(1);
+                for syllable in span {
+                    let norm = canonical_lattice_syllable(syllable);
+                    if !intact.contains(norm) {
+                        normalized_ok = false;
+                        break;
+                    }
+                    norm_len += norm.len();
+                }
+                if normalized_ok {
+                    let first = canonical_lattice_syllable(&span[0])
+                        .as_bytes()
+                        .first()
+                        .copied();
+                    if let Some(table) = first.and_then(|byte| quanpin_table(span.len(), byte)) {
+                        let mut norm_key = String::with_capacity(norm_len);
+                        for (index, syllable) in span.iter().enumerate() {
+                            if index > 0 {
+                                norm_key.push('\'');
+                            }
+                            norm_key.push_str(canonical_lattice_syllable(syllable));
+                        }
+                        uncached_complete.push((start, end, hash, table, norm_key));
+                        continue;
+                    }
+                }
+            }
+            uncached_other.push((start, end, hash));
         }
+    }
+    let total_uncached = uncached_complete.len() + uncached_other.len();
+    if total_uncached == 0 {
+        return;
+    }
+    if cache.len().saturating_add(total_uncached) > cache.capacity() {
+        for hash in hits {
+            if let Some(cached) = cache.remove(&hash) {
+                cache.insert(hash, cached);
+            }
+        }
+    }
+    if !uncached_complete.is_empty() {
+        let has_shared_table = uncached_complete.len() >= 2
+            && uncached_complete.iter().enumerate().any(|(i, (_, _, _, t, _))| {
+                uncached_complete[i + 1..]
+                    .iter()
+                    .any(|(_, _, _, other, _)| other == t)
+            });
+        if has_shared_table {
+            let mut keys_by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+            for (_, _, _, table, norm_key) in &uncached_complete {
+                let bucket = keys_by_table.entry(table.clone()).or_default();
+                if !bucket.contains(&norm_key.as_str()) {
+                    bucket.push(norm_key.as_str());
+                }
+            }
+            let fetched = database.query_lattice_spans_batch(
+                &keys_by_table,
+                span_limit,
+                uncached_complete.len(),
+            );
+            for (start, end, hash, _, norm_key) in uncached_complete {
+                let span = &syllables[start..end];
+                let rows = fetched.get(&norm_key).cloned().unwrap_or_default();
+                let mut key =
+                    String::with_capacity(span.iter().map(|syllable| syllable.len() + 1).sum());
+                for syllable in span {
+                    key.push('\'');
+                    key.push_str(syllable);
+                }
+                cache.insert(
+                    hash,
+                    CachedLatticeSpan {
+                        span_limit,
+                        span: key,
+                        rows,
+                    },
+                );
+            }
+        } else {
+            for (start, end, hash, table, norm_key) in uncached_complete {
+                let span = &syllables[start..end];
+                let rows = database.query_exact_table_rows(&table, &norm_key, span_limit);
+                let mut key =
+                    String::with_capacity(span.iter().map(|syllable| syllable.len() + 1).sum());
+                for syllable in span {
+                    key.push('\'');
+                    key.push_str(syllable);
+                }
+                cache.insert(
+                    hash,
+                    CachedLatticeSpan {
+                        span_limit,
+                        span: key,
+                        rows,
+                    },
+                );
+            }
+        }
+    }
+    for (start, end, hash) in uncached_other {
+        let span = &syllables[start..end];
+        let rows = if has_only_complete_pinyin_segments(span) {
+            database.query_lattice_span(span, span_limit)
+        } else {
+            database.query_lattice_span_with_incomplete_segments(span, span_limit)
+        };
+        let mut key = String::with_capacity(span.iter().map(|syllable| syllable.len() + 1).sum());
+        for syllable in span {
+            key.push('\'');
+            key.push_str(syllable);
+        }
+        cache.insert(
+            hash,
+            CachedLatticeSpan {
+                span_limit,
+                span: key,
+                rows,
+            },
+        );
     }
 }
 
@@ -3071,12 +3382,13 @@ fn same_row_horizontal_neighbors(left: u8, right: u8) -> bool {
     false
 }
 
-/// 无触点全拼下，单处同行水平邻键滑音（如 `f`/`g`、`g`/`h`）若把碎裂字面串恢复为全多字高频词句，允许升至首位。
+/// 单处邻键滑音若把碎裂字面串恢复为全多字高频词句，允许升至首位；无触点时只放行声母同行水平邻键（如 `f`/`g`、`g`/`h`），有真实近邻触点支撑（`touch_backed`）时亦放行韵母/中间位邻键。
 fn quanpin_neighbor_slip_leads(
     database: &PinyinDatabase,
     segments: &[String],
     literal: &WordItem,
     typo: &TypoSentence,
+    touch_backed: bool,
 ) -> bool {
     if !literal.sentence_association
         || typo.edges != 1
@@ -3107,7 +3419,14 @@ fn quanpin_neighbor_slip_leads(
             if lb == cb {
                 continue;
             }
-            if byte_diff.is_some() || b_idx != 0 || !same_row_horizontal_neighbors(lb, cb) {
+            if byte_diff.is_some() {
+                return false;
+            }
+            if touch_backed {
+                if !keys_adjacent(lb, cb) {
+                    return false;
+                }
+            } else if b_idx != 0 || !same_row_horizontal_neighbors(lb, cb) {
                 return false;
             }
             byte_diff = Some((lb, cb));

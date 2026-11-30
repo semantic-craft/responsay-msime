@@ -97,23 +97,48 @@ pub fn collect_typo_edges(
 
 /// 全拼纠错边的罚分打这个折扣（双拼另有自己的计价，不受影响）。最早在合法拼音打错集（sentences-v1 和手写聊天集各删、换、调、重按一个字母，改完仍读得成合法音节的 1812 条）和同一批原句（466 条）上扫 1、0.75、0.5，0.5 时原句首选开始掉，定了 0.75；那时纠错句一胜过字面整句就交给重排器比较，打对的输入也会被改。座位改由引擎按胜过多少决定（`typo_lead_margin`、`TYPO_SECOND_SEAT_MARGIN`）、重排器提纠错句要另高出 `ordering::CORRECTION_RERANK_MARGIN` 以后，原句的安全由这几道门槛管，折扣只决定纠错句能不能生出来：加上字母级改法后，在那 1812 条上，0.75、0.5、0.35、0.25 时纠错句改回原读法的比例是 37.4%、42.6%、46.4%、48.2%；0.25 配上这几道门槛，convert_eval 端到端原句首选和 develop 持平（10396 条，0.858）。
 pub const QUANPIN_TYPO_PENALTY_SCALE: f64 = 0.25;
+/// 重复相邻字母的额外多键罚分（按 `QUANPIN_TYPO_PENALTY_SCALE` 折后 4.0，低于通用漏/多键的 6.0）。
+pub const REPEATED_INSERTION_COST: f64 = 16.0;
 
 /// 字母级纠错最多看几个相邻的字面音节。一处乱序、按到邻键、漏按或多按一个字母，打出来的字母常常仍能切成合法音节，却和想打的读法音节数不同（`zai` 打成 `zia` 读成 zi'a）、边界错开（`hen'gao` 打成 `hengwo` 读成 heng'wo）、改动跨过两个音节的边界（`zao'lai` 打成 `zaloai`），或者落在单字母音节上（`qu'na'li` 漏了 n 读成 qu'a'li）。这时整串都是合法拼音，`resolve_series_query` 不会去纠错，一换一的音节替换也表达不了。
 pub const MAX_EDIT_WINDOW_SYLLABLES: usize = 3;
 /// 字母级纠错键在 `TYPO_KEY_BUDGET` 之外单独的预算，一换一的键吃光预算时它们照样能查到。
 pub const EDIT_KEY_BUDGET: usize = 128;
 const MAX_EDIT_WINDOW_LETTERS: usize = MAX_EDIT_WINDOW_SYLLABLES * MAX_SYLLABLE_LENGTH + 1;
+const LINEAR_DEDUP_LIMIT: usize = 16;
+const DEDUP_TABLE_SIZE: usize = 512;
+const DEDUP_TABLE_MASK: usize = DEDUP_TABLE_SIZE - 1;
+const DEDUP_EMPTY: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WindowEditKind {
+    RepeatedInsertion,
+    Transposition,
+    Neighbor,
+    MissingOrExtra,
+}
+
+impl WindowEditKind {
+    fn cost(self) -> f64 {
+        match self {
+            Self::RepeatedInsertion => REPEATED_INSERTION_COST,
+            Self::Transposition => base_cost(SyllableTypoKind::Transposition),
+            Self::Neighbor => base_cost(SyllableTypoKind::Neighbor),
+            Self::MissingOrExtra => base_cost(SyllableTypoKind::MissingOrExtra),
+        }
+    }
+}
 
 /// 一个窗口的一种字母级改法：改正后的音节（至多 `MAX_TYPO_SPAN_SYLLABLES` 个，内联避免堆分配）和这一处编辑的种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowEdit {
     syllables: [&'static str; MAX_TYPO_SPAN_SYLLABLES],
     len: u8,
-    kind: SyllableTypoKind,
+    kind: WindowEditKind,
 }
 
 impl WindowEdit {
-    fn from_slice(syllables: &[&'static str], kind: SyllableTypoKind) -> Self {
+    fn from_slice(syllables: &[&'static str], kind: WindowEditKind) -> Self {
         debug_assert!(syllables.len() <= MAX_TYPO_SPAN_SYLLABLES);
         let mut storage = [""; MAX_TYPO_SPAN_SYLLABLES];
         storage[..syllables.len()].copy_from_slice(syllables);
@@ -126,6 +151,157 @@ impl WindowEdit {
 
     fn syllables(&self) -> &[&'static str] {
         &self.syllables[..usize::from(self.len)]
+    }
+}
+
+fn fnv1a_bytes(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn hash_key(key: &str) -> u64 {
+    fnv1a_bytes(0xcbf2_9ce4_8422_2325, key.as_bytes())
+}
+
+fn hash_span_key(start: usize, end: usize, key: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a_bytes(hash, &(start as u64).to_le_bytes());
+    hash = fnv1a_bytes(hash, &(end as u64).to_le_bytes());
+    fnv1a_bytes(hash, key.as_bytes())
+}
+
+struct KeyDedupIndex {
+    seeded: bool,
+    slots: [u16; DEDUP_TABLE_SIZE],
+}
+
+impl KeyDedupIndex {
+    fn new() -> Self {
+        Self {
+            seeded: false,
+            slots: [DEDUP_EMPTY; DEDUP_TABLE_SIZE],
+        }
+    }
+
+    fn insert_slot(&mut self, index: usize, hash: u64) {
+        if index >= usize::from(DEDUP_EMPTY) {
+            return;
+        }
+        let mut slot = (hash as usize) & DEDUP_TABLE_MASK;
+        for _ in 0..DEDUP_TABLE_SIZE {
+            if self.slots[slot] == DEDUP_EMPTY {
+                self.slots[slot] = index as u16;
+                return;
+            }
+            slot = (slot + 1) & DEDUP_TABLE_MASK;
+        }
+    }
+
+    fn ensure_seeded(&mut self, planned: &[PlannedKey]) {
+        if self.seeded {
+            return;
+        }
+        self.seeded = true;
+        for (idx, entry) in planned.iter().enumerate() {
+            self.insert_slot(idx, hash_key(&entry.key));
+        }
+    }
+
+    fn contains(&mut self, planned: &[PlannedKey], key: &str) -> bool {
+        if planned.len() < LINEAR_DEDUP_LIMIT && !self.seeded {
+            return planned_key_seen(planned, key);
+        }
+        self.ensure_seeded(planned);
+        let mut slot = (hash_key(key) as usize) & DEDUP_TABLE_MASK;
+        for _ in 0..DEDUP_TABLE_SIZE {
+            let idx = self.slots[slot];
+            if idx == DEDUP_EMPTY {
+                return false;
+            }
+            if planned[usize::from(idx)].key == key {
+                return true;
+            }
+            slot = (slot + 1) & DEDUP_TABLE_MASK;
+        }
+        planned_key_seen(planned, key)
+    }
+
+    fn record(&mut self, index: usize, key: &str) {
+        if self.seeded {
+            self.insert_slot(index, hash_key(key));
+        }
+    }
+}
+
+struct SpanKeyDedupIndex {
+    seeded: bool,
+    slots: [u16; DEDUP_TABLE_SIZE],
+}
+
+impl SpanKeyDedupIndex {
+    fn new() -> Self {
+        Self {
+            seeded: false,
+            slots: [DEDUP_EMPTY; DEDUP_TABLE_SIZE],
+        }
+    }
+
+    fn insert_slot(&mut self, index: usize, hash: u64) {
+        if index >= usize::from(DEDUP_EMPTY) {
+            return;
+        }
+        let mut slot = (hash as usize) & DEDUP_TABLE_MASK;
+        for _ in 0..DEDUP_TABLE_SIZE {
+            if self.slots[slot] == DEDUP_EMPTY {
+                self.slots[slot] = index as u16;
+                return;
+            }
+            slot = (slot + 1) & DEDUP_TABLE_MASK;
+        }
+    }
+
+    fn ensure_seeded(&mut self, planned: &[PlannedKey]) {
+        if self.seeded {
+            return;
+        }
+        self.seeded = true;
+        for (idx, entry) in planned.iter().enumerate() {
+            self.insert_slot(idx, hash_span_key(entry.start, entry.end, &entry.key));
+        }
+    }
+
+    fn contains(&mut self, planned: &[PlannedKey], start: usize, end: usize, key: &str) -> bool {
+        if planned.len() < LINEAR_DEDUP_LIMIT && !self.seeded {
+            return planned
+                .iter()
+                .any(|entry| entry.start == start && entry.end == end && entry.key == key);
+        }
+        self.ensure_seeded(planned);
+        let mut slot = (hash_span_key(start, end, key) as usize) & DEDUP_TABLE_MASK;
+        for _ in 0..DEDUP_TABLE_SIZE {
+            let idx = self.slots[slot];
+            if idx == DEDUP_EMPTY {
+                return false;
+            }
+            let entry = &planned[usize::from(idx)];
+            if entry.start == start && entry.end == end && entry.key == key {
+                return true;
+            }
+            slot = (slot + 1) & DEDUP_TABLE_MASK;
+        }
+        planned
+            .iter()
+            .any(|entry| entry.start == start && entry.end == end && entry.key == key)
+    }
+
+    fn record(&mut self, index: usize, start: usize, end: usize, key: &str) {
+        if self.seeded {
+            self.insert_slot(index, hash_span_key(start, end, key));
+        }
     }
 }
 
@@ -326,12 +502,13 @@ fn plan_edit_keys(
     // 弱位置的窗口先查，同等时便宜的改法先查；稳定排序保留窗口从左到右的次序。
     readings.sort_by_key(|(_, _, weak, edit)| (!*weak, edit.kind));
     let mut added = 0;
+    let mut seen = SpanKeyDedupIndex::new();
     let mut key_buf = [0u8; MAX_TYPO_SPAN_SYLLABLES * (MAX_SYLLABLE_LENGTH + 1)];
     for (start, end, _, edit) in &readings {
         let (start, end) = (*start, *end);
         let edit_syllables = edit.syllables();
         let corrected = edit_syllables.len();
-        let penalty = base_cost(edit.kind);
+        let penalty = edit.kind.cost();
         for left in 0..=start.min(MAX_TYPO_SPAN_SYLLABLES.saturating_sub(corrected)) {
             let room = MAX_TYPO_SPAN_SYLLABLES.saturating_sub(corrected + left);
             for right in 0..=(n - end).min(room) {
@@ -345,17 +522,17 @@ fn plan_edit_keys(
                     edit_syllables,
                     &segments[end..end + right],
                 ) {
-                    if planned.iter().any(|entry| {
-                        entry.start == key_start && entry.end == key_end && entry.key == key_str
-                    }) {
+                    if seen.contains(planned, key_start, key_end, key_str) {
                         continue;
                     }
+                    let index = planned.len();
                     planned.push(PlannedKey {
                         start: key_start,
                         end: key_end,
                         key: key_str.to_owned(),
                         penalty,
                     });
+                    seen.record(index, key_start, key_end, &planned[index].key);
                 } else {
                     let key = segments[start - left..start]
                         .iter()
@@ -364,17 +541,17 @@ fn plan_edit_keys(
                         .chain(segments[end..end + right].iter().map(String::as_str))
                         .collect::<Vec<_>>()
                         .join("'");
-                    if planned.iter().any(|entry| {
-                        entry.start == key_start && entry.end == key_end && entry.key == key
-                    }) {
+                    if seen.contains(planned, key_start, key_end, &key) {
                         continue;
                     }
+                    let index = planned.len();
                     planned.push(PlannedKey {
                         start: key_start,
                         end: key_end,
                         key,
                         penalty,
                     });
+                    seen.record(index, key_start, key_end, &planned[index].key);
                 }
                 added += 1;
                 if added >= EDIT_KEY_BUDGET || planned.len() >= TYPO_KEY_BUDGET + EDIT_KEY_BUDGET {
@@ -403,7 +580,7 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
     let trie = multi_letter_syllable_trie();
     let mut edits: Vec<WindowEdit> = Vec::new();
     let mut edited = [0u8; MAX_EDIT_WINDOW_LETTERS + 1];
-    let mut consider = |text: &[u8], kind: SyllableTypoKind| {
+    let mut consider = |text: &[u8], kind: WindowEditKind| {
         for_each_reading_bounded(trie, text, max_depth, |syllables| {
             // 打错多半把一个音节拆成几个、或者造出单字母音节（zi'a、qu'a'li），改正是把它们合回去、补回去。读法比字面多出音节、或者自己带着单字母音节的，已在前缀树与深度上限中排掉。
             if syllables.len() == literal.len()
@@ -417,6 +594,19 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
             edits.push(WindowEdit::from_slice(syllables, kind));
         });
     };
+    // 重复相邻字母的误触（如 `wo'o'men -> wo'men`、`da'a'jia -> da'jia`）优先按更低罚分归类。
+    if autocorrect_types & INSERTION != 0 && length > 2 {
+        for i in 0..length {
+            let repeated = (i > 0 && letters[i] == letters[i - 1])
+                || (i + 1 < length && letters[i] == letters[i + 1]);
+            if !repeated {
+                continue;
+            }
+            edited[..i].copy_from_slice(&letters[..i]);
+            edited[i..length - 1].copy_from_slice(&letters[i + 1..]);
+            consider(&edited[..length - 1], WindowEditKind::RepeatedInsertion);
+        }
+    }
     if autocorrect_types & TRANSPOSITION != 0 && length >= 2 {
         edited[..length].copy_from_slice(letters);
         for i in 0..length - 1 {
@@ -424,7 +614,7 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
                 continue;
             }
             edited.swap(i, i + 1);
-            consider(&edited[..length], SyllableTypoKind::Transposition);
+            consider(&edited[..length], WindowEditKind::Transposition);
             edited.swap(i, i + 1);
         }
     }
@@ -434,17 +624,22 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
             let original = letters[i];
             for &key in adjacent_keys(original) {
                 edited[i] = key;
-                consider(&edited[..length], SyllableTypoKind::Neighbor);
+                consider(&edited[..length], WindowEditKind::Neighbor);
             }
             edited[i] = original;
         }
     }
-    // 多按了一个字母：改正是删掉它。
+    // 多按了一个字母：改正是删掉它（重复相邻字母已在上方优先尝试）。
     if autocorrect_types & INSERTION != 0 && length > 2 {
         for i in 0..length {
+            let repeated = (i > 0 && letters[i] == letters[i - 1])
+                || (i + 1 < length && letters[i] == letters[i + 1]);
+            if repeated {
+                continue;
+            }
             edited[..i].copy_from_slice(&letters[..i]);
             edited[i..length - 1].copy_from_slice(&letters[i + 1..]);
-            consider(&edited[..length - 1], SyllableTypoKind::MissingOrExtra);
+            consider(&edited[..length - 1], WindowEditKind::MissingOrExtra);
         }
     }
     // 漏按了一个字母：改正是补上它，漏的可以是任何字母。
@@ -454,7 +649,7 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
             edited[i + 1..=length].copy_from_slice(&letters[i..]);
             for key in b'a'..=b'z' {
                 edited[i] = key;
-                consider(&edited[..=length], SyllableTypoKind::MissingOrExtra);
+                consider(&edited[..=length], WindowEditKind::MissingOrExtra);
             }
         }
     }
@@ -561,13 +756,62 @@ fn lookup_planned_edges(
     planned: &[PlannedKey],
 ) -> Vec<TypoEdge> {
     let mut misses: Vec<String> = Vec::new();
+    let mut seen_slots = [DEDUP_EMPTY; DEDUP_TABLE_SIZE];
+    let mut seeded = false;
     for entry in planned {
         // 字母级纠错键可能和一换一的键同一个键、跨度不同（xian'zai 盖住 0..2 和 0..3）。同一个键只查一次：重复的那次在 `fetched` 里已经取不到，会拿空行把刚写进缓存的结果覆盖掉。
-        if span_cache.get_ref(&entry.key).is_none() && !misses.contains(&entry.key) {
-            if misses.is_empty() {
-                misses = Vec::with_capacity(planned.len());
+        if span_cache.get_ref(&entry.key).is_none() {
+            let is_new = if misses.len() < LINEAR_DEDUP_LIMIT && !seeded {
+                !misses.contains(&entry.key)
+            } else {
+                if !seeded {
+                    seeded = true;
+                    for (miss_idx, miss_key) in misses.iter().enumerate() {
+                        if miss_idx >= usize::from(DEDUP_EMPTY) {
+                            break;
+                        }
+                        let mut slot = (hash_key(miss_key) as usize) & DEDUP_TABLE_MASK;
+                        for _ in 0..DEDUP_TABLE_SIZE {
+                            if seen_slots[slot] == DEDUP_EMPTY {
+                                seen_slots[slot] = miss_idx as u16;
+                                break;
+                            }
+                            slot = (slot + 1) & DEDUP_TABLE_MASK;
+                        }
+                    }
+                }
+                let mut slot = (hash_key(&entry.key) as usize) & DEDUP_TABLE_MASK;
+                let mut found = false;
+                let mut empty_slot = None;
+                for _ in 0..DEDUP_TABLE_SIZE {
+                    let idx = seen_slots[slot];
+                    if idx == DEDUP_EMPTY {
+                        empty_slot = Some(slot);
+                        break;
+                    }
+                    if misses[usize::from(idx)] == entry.key {
+                        found = true;
+                        break;
+                    }
+                    slot = (slot + 1) & DEDUP_TABLE_MASK;
+                }
+                if found {
+                    false
+                } else if let Some(slot) = empty_slot {
+                    if misses.len() < usize::from(DEDUP_EMPTY) {
+                        seen_slots[slot] = misses.len() as u16;
+                    }
+                    true
+                } else {
+                    !misses.contains(&entry.key)
+                }
+            };
+            if is_new {
+                if misses.is_empty() {
+                    misses = Vec::with_capacity(planned.len());
+                }
+                misses.push(entry.key.clone());
             }
-            misses.push(entry.key.clone());
         }
     }
     if !misses.is_empty() {
@@ -613,6 +857,7 @@ fn plan_tail_keys(
     }
     let max_len = MAX_TAIL_TYPO_SPAN_SYLLABLES.min(n);
     let mut added = 0usize;
+    let mut seen = SpanKeyDedupIndex::new();
     let mut variants = Vec::new();
     for position in (n.saturating_sub(2)..n).rev() {
         let typed = &segments[position];
@@ -641,18 +886,17 @@ fn plan_tail_keys(
                         break;
                     }
                     let key = typo_span_key(segments, start, end, position - start, &typo.syllable);
-                    if planned
-                        .iter()
-                        .any(|entry| entry.start == start && entry.end == end && entry.key == key)
-                    {
+                    if seen.contains(planned, start, end, &key) {
                         continue;
                     }
+                    let index = planned.len();
                     planned.push(PlannedKey {
                         start,
                         end,
                         key,
                         penalty,
                     });
+                    seen.record(index, start, end, &planned[index].key);
                     added += 1;
                     if added >= TAIL_TYPO_KEY_BUDGET {
                         return;
@@ -694,6 +938,7 @@ fn plan_keys_with<'t>(
         .chain((0..n).filter(|&i| !weak.get(i)));
 
     let mut planned = Vec::new();
+    let mut seen = KeyDedupIndex::new();
     let mut variants = Vec::new();
     'positions: for position in positions {
         if planned.len() >= TYPO_KEY_BUDGET {
@@ -724,18 +969,20 @@ fn plan_keys_with<'t>(
                         position - start,
                         &typo.syllable,
                     );
-                    if planned_key_seen(&planned, &key) {
+                    if seen.contains(&planned, &key) {
                         continue;
                     }
                     if planned.is_empty() {
                         planned = Vec::with_capacity(TYPO_KEY_BUDGET);
                     }
+                    let index = planned.len();
                     planned.push(PlannedKey {
                         start,
                         end: start + length,
                         key,
                         penalty,
                     });
+                    seen.record(index, &planned[index].key);
                     if planned.len() >= TYPO_KEY_BUDGET {
                         break 'positions;
                     }
@@ -937,6 +1184,7 @@ fn plan_priced_tail_keys(
     }
     let max_len = MAX_TAIL_TYPO_SPAN_SYLLABLES.min(n);
     let mut added = 0usize;
+    let mut seen = SpanKeyDedupIndex::new();
     for position in (n.saturating_sub(2)..n).rev() {
         for typo in &variants[position] {
             for length in MIN_TYPO_SPAN_SYLLABLES..=max_len {
@@ -947,18 +1195,17 @@ fn plan_priced_tail_keys(
                         break;
                     }
                     let key = typo_span_key(segments, start, end, position - start, typo.syllable);
-                    if planned
-                        .iter()
-                        .any(|entry| entry.start == start && entry.end == end && entry.key == key)
-                    {
+                    if seen.contains(planned, start, end, &key) {
                         continue;
                     }
+                    let index = planned.len();
                     planned.push(PlannedKey {
                         start,
                         end,
                         key,
                         penalty: typo.penalty,
                     });
+                    seen.record(index, start, end, &planned[index].key);
                     added += 1;
                     if added >= TAIL_TYPO_KEY_BUDGET {
                         return;
@@ -1095,6 +1342,7 @@ fn plan_priced_keys_by<'t, T: 't>(
     });
 
     let mut planned = Vec::new();
+    let mut seen = KeyDedupIndex::new();
     'variants: for (penalty, _, position, syllable) in order {
         for length in MIN_TYPO_SPAN_SYLLABLES..=MAX_TYPO_SPAN_SYLLABLES.min(n) {
             let first = (position + 1).saturating_sub(length);
@@ -1104,18 +1352,20 @@ fn plan_priced_keys_by<'t, T: 't>(
                 }
                 let key =
                     typo_span_key(segments, start, start + length, position - start, syllable);
-                if planned_key_seen(&planned, &key) {
+                if seen.contains(&planned, &key) {
                     continue;
                 }
                 if planned.is_empty() {
                     planned = Vec::with_capacity(TYPO_KEY_BUDGET);
                 }
+                let index = planned.len();
                 planned.push(PlannedKey {
                     start,
                     end: start + length,
                     key,
                     penalty,
                 });
+                seen.record(index, &planned[index].key);
                 if planned.len() >= TYPO_KEY_BUDGET {
                     break 'variants;
                 }
@@ -1511,5 +1761,31 @@ mod tests {
         // 路径没有铺满全部音节时按全部位置规划。
         let untiled = edges(&["jin", "tian"], &[]);
         assert!(has(&untiled, "jun'tian", "均田"), "{untiled:?}");
+    }
+
+    #[test]
+    fn repeated_letter_deletion_uses_dedicated_lower_penalty() {
+        let repeated = edited(&["wo", "o", "men"], ALL_TYPES);
+        let entry = repeated
+            .iter()
+            .find(|(s, e, key, _)| (*s, *e, key.as_str()) == (0, 3, "wo'men"))
+            .expect("wo'o'men should plan wo'men");
+        assert_eq!(entry.3, REPEATED_INSERTION_COST);
+        assert!(REPEATED_INSERTION_COST < crate::pinyin::typos::TRANSPOSITION_COST);
+        assert!(REPEATED_INSERTION_COST < crate::pinyin::typos::MISSING_OR_EXTRA_COST);
+
+        let repeated_da = edited(&["da", "a", "jia"], ALL_TYPES);
+        let da_entry = repeated_da
+            .iter()
+            .find(|(s, e, key, _)| (*s, *e, key.as_str()) == (0, 3, "da'jia"))
+            .expect("da'a'jia should plan da'jia");
+        assert_eq!(da_entry.3, REPEATED_INSERTION_COST);
+
+        let generic_missing = edited(&["qu", "a", "li"], ALL_TYPES);
+        let missing_entry = generic_missing
+            .iter()
+            .find(|(s, e, key, _)| (*s, *e, key.as_str()) == (0, 3, "qu'na'li"))
+            .expect("qu'a'li should plan qu'na'li");
+        assert_eq!(missing_entry.3, crate::pinyin::typos::MISSING_OR_EXTRA_COST);
     }
 }

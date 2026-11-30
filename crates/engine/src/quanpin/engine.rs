@@ -83,7 +83,8 @@ impl QuanpinEngine {
             .set_english_mixed_candidates(request.english_mixed_candidates && helpcode_length == 0);
         if helpcode_length == 0 {
             self.set_key_touches(request);
-            return self.dictionary.query(
+            let mut dictionary = self.dictionary.deferred_row_cache_batch();
+            return dictionary.query(
                 &request.raw_input,
                 &request.segmentation,
                 types,
@@ -99,18 +100,21 @@ impl QuanpinEngine {
             .map(|segments| join_segments(segments))
             .unwrap_or_default();
         let codes = &request.raw_input[request.raw_input.len() - helpcode_length..];
-        let mut rows =
-            self.dictionary
-                .query(&base, &base_segmentation, types, request.fuzzy_pinyin);
-        // 有效辅助码已保证基础读音完整；单字母不能沿用首屏的 24 行截断。
-        if base.len() == 1 {
-            self.dictionary.complete_initial_candidates(
-                &base,
-                &base_segmentation,
-                types,
-                &mut rows,
-            );
-        }
+        let rows = {
+            let mut dictionary = self.dictionary.row_cache_batch();
+            let mut rows =
+                dictionary.query(&base, &base_segmentation, types, request.fuzzy_pinyin);
+            // 有效辅助码已保证基础读音完整；单字母不能沿用首屏的 24 行截断。
+            if base.len() == 1 {
+                dictionary.complete_initial_candidates(
+                    &base,
+                    &base_segmentation,
+                    types,
+                    &mut rows,
+                );
+            }
+            rows
+        };
         let empty = HelpcodeKeymap::default();
         let keymap = keymap.unwrap_or(&empty);
         if helpcode_length == 2 {
@@ -231,7 +235,8 @@ impl QuanpinEngine {
     }
 
     pub fn convert_pinned(&mut self, syllables: &[String], pins: &[PinnedSpan]) -> Vec<PinnedSpan> {
-        self.dictionary.convert_pinned(syllables, pins)
+        let mut dictionary = self.dictionary.row_cache_batch();
+        dictionary.convert_pinned(syllables, pins)
     }
 
     pub fn reset_cache(&mut self) {

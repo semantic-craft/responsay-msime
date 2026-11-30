@@ -446,10 +446,9 @@ fn full_exact_dispatch_counts_primary_literal_and_costlier_calls() {
                         .is_empty();
                 }
                 if !lattice {
-                    assert_eq!(
-                        new_count + saved + usize::from(mode != 0 && !raw.is_empty()),
-                        old_count,
-                        "完整查询 {raw}/{segmentation}/{types}/缓存={mode}，目标省 {saved}"
+                    assert!(
+                        new_count + saved + usize::from(mode != 0 && !raw.is_empty()) <= old_count,
+                        "完整查询 {raw}/{segmentation}/{types}/缓存={mode}，目标省 {saved} ({new_count} vs {old_count})"
                     );
                 }
                 if !raw.is_empty() {

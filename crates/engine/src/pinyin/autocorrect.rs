@@ -439,12 +439,52 @@ fn correction_index() -> &'static CompactCorrectionIndex {
 
 pub(crate) fn warm_correction_index() {
     let _ = correction_index();
+    let _ = syllable_prior_ranks();
 }
 
 const NO_PREDECESSOR: usize = usize::MAX;
 const SMALL_FINALIZE_BEAM: usize = 36;
+const SYLLABLE_FREQUENCY: &str = include_str!("../nine_key/syllable_frequency.tsv");
 
-/// One propagated cut hypothesis, ranked by (edge_count, weight, arrival): fewest corrections, then summed correction weight, then generation order (positions ascending, pieces longest first, table order).
+/// 每个合法音节按语料频度降序排列的紧凑名次（0 最常见）；用于打破同纠错边数、同权重平局，避免按字母表顺序丢掉 `guan`/`suan`/`xuan`/`yuan` 等高频音节。
+fn syllable_prior_ranks() -> &'static [u16] {
+    static RANKS: OnceLock<Box<[u16]>> = OnceLock::new();
+    RANKS.get_or_init(|| {
+        let mut weights: HashMap<&str, i64> = HashMap::with_capacity(512);
+        for line in SYLLABLE_FREQUENCY.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if let Some((syllable, weight)) = line.split_once('\t') {
+                if let Ok(weight) = weight.parse::<i64>() {
+                    weights.insert(syllable, weight);
+                }
+            }
+        }
+        let syllables = intact_pinyin_list();
+        let mut order: Vec<(usize, i64)> = syllables
+            .iter()
+            .enumerate()
+            .map(|(index, &syllable)| (index, weights.get(syllable).copied().unwrap_or(0)))
+            .collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut ranks = vec![u16::MAX; syllables.len()];
+        for (rank, (index, _)) in order.into_iter().enumerate() {
+            ranks[index] = u16::try_from(rank).unwrap_or(u16::MAX);
+        }
+        ranks.into_boxed_slice()
+    })
+}
+
+fn syllable_prior_rank(syllable: &str) -> u32 {
+    let ranks = syllable_prior_ranks();
+    intact_pinyin_list()
+        .binary_search(&syllable)
+        .ok()
+        .map_or(u32::from(u16::MAX), |index| u32::from(ranks[index]))
+}
+
+/// One propagated cut hypothesis, ranked by (edge_count, weight, segment_count, prior_rank, arrival): fewest corrections, then summed correction weight, then fewest segments (preferring intact syllables over split vowels like `xi'gu'a`), then syllable frequency prior rank, then generation order.
 #[derive(Debug, Clone, Copy)]
 struct Hypothesis {
     edge_count: usize,
@@ -452,6 +492,10 @@ struct Hypothesis {
     prev_index: usize,
     arrival: usize,
     weight: i32,
+    /// Number of segments along this cut so intact syllables beat gratuitous vowel splits (`xi'gua` over `xi'gu'a`).
+    segment_count: u16,
+    /// Sum of prior frequency ranks over corrected syllables (0 for literal syllables; smaller is more common).
+    prior_rank: u32,
     /// Typed letters the edge consumed: one fewer than the syllable for a deletion, one more for an insertion.
     raw_length: usize,
     syllable: &'static str,
@@ -484,7 +528,13 @@ impl Search {
             return;
         }
         let rank = |hypothesis: &Hypothesis| {
-            (hypothesis.edge_count, hypothesis.weight, hypothesis.arrival)
+            (
+                hypothesis.edge_count,
+                hypothesis.weight,
+                hypothesis.segment_count,
+                hypothesis.prior_rank,
+                hypothesis.arrival,
+            )
         };
         if self.k == 1 {
             // 只取首选时直接扫描最低成本，省去排序和去重。
@@ -552,6 +602,7 @@ impl Search {
         syllable: &'static str,
         corrected: bool,
         edge_weight: i32,
+        edge_prior_rank: u32,
     ) {
         let end = start + raw_length;
         for parent_index in 0..self.best[start].len() {
@@ -587,6 +638,8 @@ impl Search {
                 prev_index: parent_index,
                 arrival,
                 weight: parent.weight + edge_weight,
+                segment_count: parent.segment_count.saturating_add(1),
+                prior_rank: parent.prior_rank.saturating_add(edge_prior_rank),
                 raw_length,
                 syllable,
                 corrected,
@@ -637,6 +690,7 @@ pub fn autocorrect_cut_kbest(
         return Vec::new();
     }
     let index = correction_index();
+    let prior_ranks = syllable_prior_ranks();
     let bytes = pinyin.as_bytes();
     let length = bytes.len();
     let mut search = Search::new(length, k);
@@ -645,6 +699,8 @@ pub fn autocorrect_cut_kbest(
         prev_index: NO_PREDECESSOR,
         arrival: 0,
         weight: 0,
+        segment_count: 0,
+        prior_rank: 0,
         raw_length: 0,
         syllable: "",
         corrected: false,
@@ -660,7 +716,7 @@ pub fn autocorrect_cut_kbest(
             let piece = &bytes[start..start + raw_length];
             // 合法音节片段不作为纠错键处理。
             if let Some(syllable) = intact_piece(piece) {
-                search.extend(length, start, raw_length, syllable, false, 0);
+                search.extend(length, start, raw_length, syllable, false, 0, 0);
                 continue;
             }
             // 两字母错键落在输入末尾时，若前缀已能拼出合法头或换位头（`hauz` 的 `hau` -> `hua`），优先交给「纠错头 + 简拼尾」（`hua'z`）；若前缀无此读法（`meiyouwenit`），保留末尾换位纠错（`mei'you'wen'ti`）。
@@ -687,6 +743,7 @@ pub fn autocorrect_cut_kbest(
                     syllable,
                     true,
                     correction_weight_bytes(piece, syllable, enabled_bits),
+                    u32::from(prior_ranks[usize::from(target.syllable_index)]),
                 );
             }
         }
@@ -769,6 +826,7 @@ pub fn autocorrect_cut_kbest_with_touch(
         return Vec::new();
     }
     let index = correction_index();
+    let prior_ranks = syllable_prior_ranks();
     let bytes = pinyin.as_bytes();
     let length = bytes.len();
     let mut search = Search::new(length, k);
@@ -777,6 +835,8 @@ pub fn autocorrect_cut_kbest_with_touch(
         prev_index: NO_PREDECESSOR,
         arrival: 0,
         weight: 0,
+        segment_count: 0,
+        prior_rank: 0,
         raw_length: 0,
         syllable: "",
         corrected: false,
@@ -790,7 +850,7 @@ pub fn autocorrect_cut_kbest_with_touch(
         for raw_length in (1..=(length - start).min(MAX_SYLLABLE_LENGTH)).rev() {
             let piece = &bytes[start..start + raw_length];
             if let Some(syllable) = intact_piece(piece) {
-                search.extend(length, start, raw_length, syllable, false, 0);
+                search.extend(length, start, raw_length, syllable, false, 0, 0);
                 continue;
             }
             if raw_length == 2
@@ -823,7 +883,15 @@ pub fn autocorrect_cut_kbest_with_touch(
                         } else {
                             correction_weight_bytes(piece, syllable, enabled_bits)
                         };
-                    search.extend(length, start, raw_length, syllable, true, weight);
+                    search.extend(
+                        length,
+                        start,
+                        raw_length,
+                        syllable,
+                        true,
+                        weight,
+                        u32::from(prior_ranks[usize::from(target.syllable_index)]),
+                    );
                 }
             }
             if autocorrect_types & autocorrect_type::NEIGHBOR != 0
@@ -857,6 +925,7 @@ pub fn autocorrect_cut_kbest_with_touch(
                                     syllable,
                                     true,
                                     touch_cut_weight(penalty),
+                                    syllable_prior_rank(syllable),
                                 );
                             }
                         }
@@ -1042,13 +1111,15 @@ mod tests {
             prev_index: NO_PREDECESSOR,
             arrival: 0,
             weight: 0,
+            segment_count: 0,
+            prior_rank: 0,
             raw_length: 0,
             syllable: "",
             corrected: false,
             sequence: 0,
         });
 
-        search.extend(1, 0, 1, "shi", true, TRANSPOSITION_WEIGHT);
+        search.extend(1, 0, 1, "shi", true, TRANSPOSITION_WEIGHT, 0);
 
         assert_eq!(search.best[1].len(), 1);
         assert_eq!(search.best[1].capacity(), 3);
@@ -1075,6 +1146,8 @@ mod tests {
                 prev_index: 0,
                 arrival: index,
                 weight: index as i32,
+                segment_count: 1,
+                prior_rank: 0,
                 raw_length: 1,
                 syllable: "shi",
                 corrected: true,
@@ -1355,7 +1428,7 @@ mod tests {
     fn kbest_orders_by_edges_weight_and_table_order() {
         let ahan = readings("ahan", BOTH);
         assert!(
-            ahan.len() >= 2 && ahan[0] == "shan" && ahan[1] == "zhan",
+            ahan.len() >= 2 && ahan[0] == "zhan" && ahan[1] == "shan",
             "{ahan:?}"
         );
         let shng = readings("shng", ALL);
@@ -1379,7 +1452,7 @@ mod tests {
         assert_eq!(gai.weight, NEIGHBOR_WEIGHT);
         let baio = readings("baio", ALL_FOUR);
         assert!(
-            baio.len() >= 3 && baio[..3] == ["biao", "bai", "bao"],
+            baio.len() >= 3 && baio[..3] == ["biao", "bao", "bai"],
             "{baio:?}"
         );
         for (input, types) in [
@@ -1477,7 +1550,7 @@ mod tests {
         assert_eq!(
             segments_of("zhnggu", ALL),
             [
-                segment("zhang", "zhng", 0, true),
+                segment("zhong", "zhng", 0, true),
                 segment("gu", "gu", 4, false)
             ]
         );
@@ -1617,6 +1690,24 @@ mod tests {
             &tuning,
         );
         assert_eq!(border_cuts[0].segments[0].syllable, "gai");
+    }
+
+    #[test]
+    fn frequency_tie_breaker_keeps_common_uan_syllables_in_kbest() {
+        let uan = readings("uan", DELETION);
+        assert_eq!(uan.len(), 9, "{uan:?}");
+        for common in ["yuan", "guan", "quan", "huan", "xuan", "suan"] {
+            assert!(
+                uan.iter().any(|syllable| syllable == common),
+                "missing common *uan syllable {common}: {uan:?}"
+            );
+        }
+        assert!(
+            !uan.iter().any(|syllable| syllable == "cuan"),
+            "rare cuan should not displace common *uan syllables: {uan:?}"
+        );
+        let best = autocorrect_cut_kbest("uan", DELETION, 1);
+        assert_eq!(best.first().map(reading), uan.first().cloned());
     }
 }
 

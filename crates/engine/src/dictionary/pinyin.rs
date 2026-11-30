@@ -49,6 +49,7 @@ const INVALID_DICTIONARY_KEY: &str = "Invalid pinyin dictionary key";
 
 pub struct PinyinDatabase {
     connection: Option<Connection>,
+    read_only: bool,
     data_version: Option<i64>,
     overlay: SharedUserOverlay,
     overlay_generation: u64,
@@ -70,6 +71,7 @@ impl PinyinDatabase {
         };
         let mut database = Self {
             connection,
+            read_only,
             data_version: None,
             overlay,
             overlay_generation,
@@ -101,6 +103,9 @@ impl PinyinDatabase {
     }
 
     fn sqlite_data_version_changed(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(connection) = &self.connection else {
             return false;
         };
@@ -140,8 +145,11 @@ impl PinyinDatabase {
         }
     }
 
-    /// 当前的 `PRAGMA data_version`，不改 `database_changed` 记下的值；词典没打开或读取失败时为 `None`。
+    /// 当前的 `PRAGMA data_version`，不改 `database_changed` 记下的值；词典没打开或读取失败时为 `None`。只读词库跳过 `PRAGMA data_version`，仅随覆盖层代数变化。
     pub fn data_version(&self) -> Option<i64> {
+        if self.read_only {
+            return self.is_open().then_some(self.overlay.generation() as i64);
+        }
         let connection = self.connection.as_ref()?;
         let mut statement = connection.prepare_cached("PRAGMA data_version").ok()?;
         statement.query_row((), |row| row.get::<_, i64>(0)).ok()
@@ -464,26 +472,146 @@ impl PinyinDatabase {
             keys_by_table.entry(table).or_default().push(key.as_str());
         }
         for (table, table_keys) in &keys_by_table {
-            let rows = self.batch_rows(table, table_keys, usize::MAX);
-            if !rows.is_empty() && result.capacity() == 0 {
-                result.reserve(keys.len());
-            }
-            // 按权重读取，每个键最先出现的是它的最高权重行；已有槽只借用键查找。
-            for row in rows {
-                if let Some(slot) = result.get_mut(row.key.as_str()) {
-                    if slot.len() < per_key_limit {
-                        slot.push(row);
-                    }
-                } else {
-                    let key = row.key.clone();
-                    let mut slot =
-                        query_capacity(per_key_limit).map_or_else(Vec::new, Vec::with_capacity);
-                    slot.push(row);
-                    result.insert(key, slot);
-                }
-            }
+            self.populate_exact_table_keys_per_key(
+                table,
+                table_keys,
+                per_key_limit,
+                keys.len(),
+                &mut result,
+            );
         }
         result
+    }
+
+    /// 批量按表查询完整跨度的词网格精确键，每个跨度最多返回 `span_limit` 行并按权重降序排列。
+    pub(crate) fn query_exact_table_rows(
+        &self,
+        table: &str,
+        key: &str,
+        limit: usize,
+    ) -> Vec<DictRow> {
+        self.exact_table_rows(table, key, limit)
+    }
+
+    pub(crate) fn query_lattice_spans_batch(
+        &self,
+        keys_by_table: &BTreeMap<String, Vec<&str>>,
+        span_limit: usize,
+        total_keys: usize,
+    ) -> HashMap<String, Vec<DictRow>> {
+        let mut result: HashMap<String, Vec<DictRow>> = HashMap::new();
+        if !self.is_open() || keys_by_table.is_empty() || span_limit == 0 {
+            return result;
+        }
+        for (table, table_keys) in keys_by_table {
+            self.populate_exact_table_keys_per_key(
+                table,
+                table_keys,
+                span_limit,
+                total_keys,
+                &mut result,
+            );
+        }
+        result
+    }
+
+    fn populate_exact_table_keys_per_key(
+        &self,
+        table: &str,
+        table_keys: &[&str],
+        per_key_limit: usize,
+        reserve_hint: usize,
+        result: &mut HashMap<String, Vec<DictRow>>,
+    ) {
+        const CHUNK_SIZE: usize = 256;
+        if table.is_empty() || table_keys.is_empty() || per_key_limit == 0 {
+            return;
+        }
+        if table_keys.len() == 1 {
+            let key = table_keys[0];
+            let rows = self.exact_table_rows(table, key, per_key_limit);
+            if !rows.is_empty() {
+                if result.capacity() == 0 {
+                    result.reserve(reserve_hint);
+                }
+                result.insert(key.to_owned(), rows);
+            }
+            return;
+        }
+        let push_row = |result: &mut HashMap<String, Vec<DictRow>>, row: DictRow| {
+            if result.capacity() == 0 {
+                result.reserve(reserve_hint);
+            }
+            if let Some(slot) = result.get_mut(row.key.as_str()) {
+                if slot.len() < per_key_limit {
+                    slot.push(row);
+                }
+            } else {
+                let key = row.key.clone();
+                let mut slot =
+                    query_capacity(per_key_limit).map_or_else(Vec::new, Vec::with_capacity);
+                slot.push(row);
+                result.insert(key, slot);
+            }
+        };
+        if self.overlay.has_pinyin() {
+            let guard = self.overlay.read();
+            if let Some(table_overlay) = guard.pinyin.get(table) {
+                let fetch_limit = per_key_limit.saturating_add(table_overlay.deleted.len());
+                let sql_bound = sql_limit(fetch_limit);
+                let mut base = Vec::new();
+                for chunk in table_keys.chunks(CHUNK_SIZE) {
+                    let sql = if sql_bound < 0 {
+                        batch_sql(table, chunk.len(), -1)
+                    } else {
+                        batch_per_key_sql(table, chunk.len(), sql_bound)
+                    };
+                    self.visit_rows(&sql, params_from_iter(chunk.iter().copied()), |row| {
+                        if !table_overlay.is_deleted(&row.key, &row.value)
+                            && !table_overlay.has_upsert(&row.key, &row.value)
+                        {
+                            base.push(row);
+                        }
+                    });
+                }
+                for row in &table_overlay.upserts {
+                    if table_keys.contains(&row.key.as_str()) {
+                        base.push(DictRow {
+                            key: row.key.clone(),
+                            value: row.value.clone(),
+                            weight: row.weight,
+                        });
+                    }
+                }
+                base.sort_by_key(|row| std::cmp::Reverse(row.weight));
+                for row in base {
+                    push_row(result, row);
+                }
+                return;
+            }
+        }
+        let sql_bound = sql_limit(per_key_limit);
+        for chunk in table_keys.chunks(CHUNK_SIZE) {
+            if chunk.len() == 1 {
+                let key = chunk[0];
+                let rows = self.exact_table_rows(table, key, per_key_limit);
+                if !rows.is_empty() {
+                    if result.capacity() == 0 {
+                        result.reserve(reserve_hint);
+                    }
+                    result.insert(key.to_owned(), rows);
+                }
+                continue;
+            }
+            let sql = if sql_bound < 0 {
+                batch_sql(table, chunk.len(), -1)
+            } else {
+                batch_per_key_sql(table, chunk.len(), sql_bound)
+            };
+            self.visit_rows(&sql, params_from_iter(chunk.iter().copied()), |row| {
+                push_row(result, row);
+            });
+        }
     }
 
     /// 按简拼查词：`codes` 是同样长度的简拼（每个音节的首字母，`mt`、`cflm`），一个字母一个音节，词条的 `jp` 等于其中任何一个就算。按首字母分表，每张表一条 `jp IN (...)` 语句（`jp` 有索引），合起来按权重从高到低取前 `limit` 行；同一个词按不同的码出现时只留第一行。九宫格用它把每个数字当成一个音节的声母来查（#5640）。
@@ -772,6 +900,7 @@ impl PinyinDatabase {
         let _ = connection.busy_timeout(BUSY_TIMEOUT);
         let database = Self {
             connection: Some(connection),
+            read_only: true,
             data_version: None,
             overlay: SharedUserOverlay::default(),
             overlay_generation: 0,
@@ -1272,6 +1401,33 @@ fn batch_sql(table: &str, key_count: usize, limit: i64) -> String {
     }
     sql.push_str(") ORDER BY \"weight\" DESC LIMIT ");
     push_limit(&mut sql, limit);
+    sql
+}
+
+/// 每个键按权重降序最多取 `per_key_limit` 行的批量查询，避免 `IN (...)` 无界反序列化每个键的所有同音行。
+fn batch_per_key_sql(table: &str, key_count: usize, per_key_limit: i64) -> String {
+    const PREFIX: &str = "SELECT \"key\", \"value\", \"weight\" FROM (SELECT \"key\", \"value\", \"weight\", ROW_NUMBER() OVER (PARTITION BY \"key\" ORDER BY \"weight\" DESC) AS rn FROM \"";
+    const MID: &str = "\" WHERE \"key\" IN (";
+    const SUFFIX: &str = ")) WHERE rn <= ";
+    let mut sql = String::with_capacity(
+        PREFIX.len()
+            + table.len()
+            + MID.len()
+            + key_count.saturating_mul(2)
+            + SUFFIX.len()
+            + limit_len(per_key_limit),
+    );
+    sql.push_str(PREFIX);
+    sql.push_str(table);
+    sql.push_str(MID);
+    for index in 0..key_count {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql.push_str(SUFFIX);
+    push_limit(&mut sql, per_key_limit);
     sql
 }
 
