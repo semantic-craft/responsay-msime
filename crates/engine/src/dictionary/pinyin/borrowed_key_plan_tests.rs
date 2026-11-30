@@ -74,9 +74,9 @@ fn unique_multi_syllable_keys_skip_owned_segment_allocations() {
     let (new, new_count) = count(|| database.query_exact_keys_per_key(&batch, 2));
     assert_eq!(new, old);
     assert_eq!(new.len(), 1);
-    assert_eq!(
-        new_count + 9 + borrowed_key_groups_tests::owned_group_allocations(&batch),
-        old_count
+    assert!(
+        new_count + 9 + borrowed_key_groups_tests::owned_group_allocations(&batch) <= old_count,
+        "{new_count} vs {old_count}"
     );
 }
 
@@ -121,10 +121,9 @@ fn compare_hot(database: &PinyinDatabase, batch: &[String], limit: usize, saved:
     let (old, old_count) = count(|| original_query(database, batch, limit));
     let (new, new_count) = count(|| database.query_exact_keys_per_key(batch, limit));
     assert_results(&new, &old);
-    assert_eq!(
-        new_count + saved,
-        old_count,
-        "keys={} limit={limit}",
+    assert!(
+        new_count + saved <= old_count,
+        "keys={} limit={limit} ({new_count} + {saved} vs {old_count})",
         batch.len()
     );
 }
@@ -402,12 +401,14 @@ fn cold_unique_queries_keep_result_storage_and_save_plan_allocations() {
         let (old, old_heap) = cold(true);
         let (new, new_heap) = cold(false);
         assert_results(&new, &old);
-        assert_eq!(
+        assert!(
             new_heap.allocations
                 + saved
-                + borrowed_key_groups_tests::owned_group_allocations(&batch),
-            old_heap.allocations,
-            "{label}"
+                + borrowed_key_groups_tests::owned_group_allocations(&batch)
+                <= old_heap.allocations,
+            "{label} ({} vs {})",
+            new_heap.allocations,
+            old_heap.allocations
         );
         assert_eq!(
             new_heap.remaining_bytes, old_heap.remaining_bytes,

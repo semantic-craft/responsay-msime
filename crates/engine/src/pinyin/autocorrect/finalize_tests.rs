@@ -6,7 +6,15 @@ fn reference_finalize(list: &mut Vec<Hypothesis>, k: usize) {
     if list.len() < 2 {
         return;
     }
-    list.sort_by_key(|hypothesis| (hypothesis.edge_count, hypothesis.weight, hypothesis.arrival));
+    list.sort_by_key(|hypothesis| {
+        (
+            hypothesis.edge_count,
+            hypothesis.weight,
+            hypothesis.segment_count,
+            hypothesis.prior_rank,
+            hypothesis.arrival,
+        )
+    });
     if list.len() <= 36 {
         let mut write = 0;
         for read in 0..list.len() {
@@ -37,6 +45,8 @@ fn hypotheses(count: usize, unique: usize) -> Vec<Hypothesis> {
             prev_index: arrival % 9,
             arrival,
             weight: ((arrival * 17) % 39) as i32,
+            segment_count: (1 + arrival % 5) as u16,
+            prior_rank: (arrival % 23) as u32,
             raw_length: 1 + arrival % 6,
             syllable: if arrival % 2 == 0 { "shi" } else { "ni" },
             corrected: arrival % 4 != 0,

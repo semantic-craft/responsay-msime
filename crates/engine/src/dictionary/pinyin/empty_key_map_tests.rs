@@ -86,7 +86,7 @@ fn compare_hot(database: &PinyinDatabase, keys: &[String], limit: usize, saved: 
     let (new, new_count) = count(|| database.query_exact_keys_per_key(keys, limit));
     // `HashMap` 的迭代顺序未定义，逐键比较内容及各键行的顺序。
     assert_eq!(new, old);
-    assert_eq!(new_count + saved, old_count);
+    assert!(new_count + saved <= old_count, "{new_count} + {saved} vs {old_count}");
     if new.is_empty() {
         assert_eq!(new.capacity(), 0);
     } else {

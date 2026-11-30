@@ -2078,5 +2078,79 @@ fn typo_span_cache_4096_and_sentence_recall_cover_coincidental_tiles_and_final_t
     }
 }
 
+#[test]
+fn equal_cost_corrected_cuts_rank_sentences_by_actual_lattice_weight() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("bang", "帮", 50_000)
+        .insert("wo", "我", 80_000)
+        .insert("bang'wo", "帮我", 500_000)
+        .insert("yuan", "元", 10_000)
+        .insert("guan", "关", 10_000)
+        .insert("quan", "全", 10_000)
+        .insert("huan", "换", 10_000)
+        .insert("chuang", "窗", 10_000)
+        .insert("yuan'chuang", "圆床", 20_000)
+        .insert("guan'chuang", "关窗", 2_000_000)
+        .insert("quan'chuang", "全床", 200_000)
+        .insert("huan'chuang", "换床", 500_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+    let rows = dictionary.query("bangwouanchuang", "", ALL_FOUR, NO_FUZZY);
+    let sentences: Vec<(&str, i64)> = rows
+        .iter()
+        .filter(|item| item.source == CandidateSource::Generated && item.sentence_association)
+        .map(|item| (item.word.as_str(), item.weight))
+        .collect();
+    assert_eq!(
+        rows.first().map(|item| item.word.as_str()),
+        Some("帮我关窗"),
+        "{sentences:?}"
+    );
+    assert_eq!(rows[0].corrected_from, "bangwouanchuang");
+    assert!(
+        sentences.windows(2).all(|pair| pair[0].1 >= pair[1].1),
+        "equal-cost corrected sentences must be sorted descending by lattice weight: {sentences:?}"
+    );
+    assert!(
+        sentences.len() >= 4,
+        "expected multiple equal-cost corrected sentences: {sentences:?}"
+    );
+}
+
+#[test]
+fn read_only_row_cache_batch_tracks_overlay_generation_and_preserves_rows() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("ni", "你", 8000)
+        .insert("hao", "好", 8000)
+        .insert("ni'hao", "你好", 10_000);
+
+    let overlay = crate::dictionary::overlay::SharedUserOverlay::default();
+    let mut dictionary =
+        QuanpinDictionary::new_with_options(&fixture.paths, true, overlay.clone());
+    assert_eq!(dictionary.database.data_version(), Some(0));
+
+    let first = {
+        let mut batch = dictionary.deferred_row_cache_batch();
+        batch.query("nihao", "ni'hao", NONE, NO_FUZZY)
+    };
+    assert_eq!(first.first().map(|item| item.word.as_str()), Some("你好"));
+    assert!(!dictionary.database.database_changed());
+
+    let updated = crate::dictionary::overlay::UserOverlayData::from_json(
+        r#"{"version":1,"revision":"r1","entries":[{"dictionary":"pinyin","operation":"upsert","key":"ni'hao","value":"妮好","weight":999999}]}"#,
+    )
+    .expect("valid overlay json");
+    overlay.replace(updated);
+    assert!(dictionary.database.data_version() > Some(0));
+
+    let second = {
+        let mut batch = dictionary.deferred_row_cache_batch();
+        batch.query("nihao", "ni'hao", NONE, NO_FUZZY)
+    };
+    assert_eq!(second.first().map(|item| item.word.as_str()), Some("妮好"));
+}
+
 #[path = "path_page_compaction_tests.rs"]
 mod path_page_compaction_tests;
