@@ -55,6 +55,14 @@ pub struct PinyinDatabase {
     overlay_generation: u64,
 }
 
+struct ReadTransactionGuard<'a>(&'a PinyinDatabase);
+
+impl Drop for ReadTransactionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end_read();
+    }
+}
+
 impl PinyinDatabase {
     /// READWRITE without CREATE, busy timeout 250 ms (QD:239-246). A missing file leaves the database closed and every query empty.
     #[cfg(test)]
@@ -324,6 +332,14 @@ impl PinyinDatabase {
         let mut result = Vec::new();
         let has_overlay = self.overlay.has_pinyin();
         let char_count = word.chars().count() as i64;
+        let read_guard = self
+            .connection
+            .as_ref()
+            .is_some_and(Connection::is_autocommit)
+            .then(|| {
+                self.begin_read();
+                ReadTransactionGuard(self)
+            });
         // 编号表之后只有一个溢出桶；同一词面有多条读音时在 LIMIT 前去重，避免吞掉后面的建议。
         for size in segments.len() + 1..=MAXIMUM_NUMBERED_SYLLABLES.max(segments.len()) + 1 {
             let Some(table) = quanpin_table(size, initial) else {
@@ -385,6 +401,7 @@ impl PinyinDatabase {
                 result.push(row);
             }
         }
+        drop(read_guard);
         result.sort_by(|left, right| {
             right
                 .weight
@@ -2170,6 +2187,38 @@ mod tests {
             ["树", "手机"]
         );
         assert_eq!(values(&database.query_next_words("𠮷", "ji", 8)), ["祥"]);
+    }
+
+    #[test]
+    fn next_word_continuations_preserve_outer_read_transaction_and_close_own_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[
+                ("tbl_2_c", "chi'fan", "吃饭", 100),
+                ("tbl_3_c", "chi'dong'xi", "吃东西", 80),
+            ],
+        );
+        let database = PinyinDatabase::open(&path);
+        assert!(database.connection.as_ref().unwrap().is_autocommit());
+        assert_eq!(
+            values(&database.query_next_words("吃", "chi", 8)),
+            ["饭", "东西"]
+        );
+        assert!(database.connection.as_ref().unwrap().is_autocommit());
+
+        database.begin_read();
+        assert!(!database.connection.as_ref().unwrap().is_autocommit());
+        assert_eq!(
+            values(&database.query_next_words("吃", "chi", 8)),
+            ["饭", "东西"]
+        );
+        assert!(
+            !database.connection.as_ref().unwrap().is_autocommit(),
+            "query_next_words must not close a caller-managed read transaction"
+        );
+        database.end_read();
+        assert!(database.connection.as_ref().unwrap().is_autocommit());
     }
 
     #[test]

@@ -518,8 +518,9 @@ impl Session {
                 self.input.handle_command(command)
             };
         }
-        let selected = (self.prediction.enabled && command == Command::CommitCandidate)
-            .then(|| self.snapshot().candidates.first().cloned())
+        self.prediction.clear();
+        let selected = (command == Command::CommitCandidate)
+            .then(|| self.selected_candidate_for_prediction(0))
             .flatten();
         if self.nine_key.active() {
             // 九宫格没有整句改字，改字的光标键就是它的光标键。
@@ -639,11 +640,8 @@ impl Session {
             self.show_prediction(&word, &pinyin, &row.word, &row.word);
             return KeyResult::committed(row.word.to_string()).with_diagnostic(diagnostic);
         }
-        let selected = self
-            .prediction
-            .enabled
-            .then(|| self.snapshot().candidates.get(index).cloned())
-            .flatten();
+        self.prediction.clear();
+        let selected = self.selected_candidate_for_prediction(index);
         if self.nine_key.active() {
             let result = self.nine_key.select(index);
             let result = self.after_nine_key(result);
@@ -897,6 +895,36 @@ impl Session {
     /// 宿主挂了候选打分器时打开：上屏后联想的词库续写多取到 32 条，由 [`Self::order_prediction`] 按模型排过之后仍只给 8 条。关着（默认）时联想与不打分的宿主逐行相同。只影响之后的联想，不改正在显示的行。
     pub fn set_prediction_pool(&mut self, enabled: bool) {
         self.prediction.set_pool(enabled);
+    }
+
+    pub fn set_deferred_prediction(&mut self, deferred: bool) {
+        self.prediction.set_deferred(deferred);
+        if !deferred && self.prediction.has_pending() {
+            let _ = self.flush_deferred_prediction();
+        }
+    }
+
+    pub fn has_deferred_prediction(&self) -> bool {
+        self.prediction.has_pending()
+    }
+
+    pub fn flush_deferred_prediction(&mut self) -> bool {
+        if !self.prediction.has_pending() {
+            return false;
+        }
+        if !self.prediction_context_valid() {
+            self.prediction.clear();
+            return false;
+        }
+        let personal = self
+            .input
+            .personal_context_applies()
+            .then_some(self.input.personal_context.as_ref());
+        let populated = self.prediction.flush(personal);
+        if populated {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        populated
     }
 
     /// 宿主挂了逐键打分器时，26 键全拼每条切分至少解出 `paths` 条整句读法，留给打分器从中挑首选（[`crate::ordering::SENTENCE_POOL`]）；0（默认）照不挂打分器时的条数。九键、双拼和其他方案不受影响。只影响之后的查询，不改正在显示的行。
@@ -1348,17 +1376,29 @@ impl Session {
         result
     }
 
-    fn predict_after_commit(&mut self, selected: Option<WordItem>, result: &KeyResult) {
-        if !self.prediction.enabled
-            || self.nine_key.active()
-            || self.input.has_composition()
-            || self.input.dedicated_english
-            || self.input.local_mode != LocalInputMode::None
-            || !matches!(
+    fn selected_candidate_for_prediction(&self, index: usize) -> Option<WordItem> {
+        if !self.prediction.is_active() {
+            return None;
+        }
+        if !self.nine_key.active() {
+            return self.input.candidates().get(index).cloned();
+        }
+        self.nine_key.snapshot().candidates.get(index).cloned()
+    }
+
+    fn prediction_context_valid(&self) -> bool {
+        !self.nine_key.active()
+            && !self.input.has_composition()
+            && !self.input.dedicated_english
+            && self.input.local_mode == LocalInputMode::None
+            && matches!(
                 self.input.scheme(),
                 SchemeType::Quanpin | SchemeType::Shuangpin
             )
-        {
+    }
+
+    fn predict_after_commit(&mut self, selected: Option<WordItem>, result: &KeyResult) {
+        if !self.prediction.is_active() || !self.prediction_context_valid() {
             return;
         }
         let Some(selected) = selected else { return };
