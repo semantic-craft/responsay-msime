@@ -15,9 +15,17 @@ const LIMIT: usize = 8;
 /// 打开候选池（[`Prediction::set_pool`]）时词库续写多取到几条，模型排过之后仍只给 [`LIMIT`] 条。与 `PinyinDatabase::query_next_words` 每张表的上限相同。
 pub(super) const POOL: usize = 32;
 
+struct PendingPrediction {
+    word: String,
+    pinyin: String,
+    committed: String,
+    previous: String,
+}
+
 pub(super) struct Prediction {
     pub enabled: bool,
     allowed: bool,
+    deferred: bool,
     /// 宿主挂了候选打分器：词库续写多取到 [`POOL`] 条，等 [`Self::order`] 按模型排过再截到 [`LIMIT`]。
     pool: bool,
     pub rows: Vec<WordItem>,
@@ -28,6 +36,7 @@ pub(super) struct Prediction {
     spare: Vec<(WordItem, (String, String))>,
     /// 这次上屏的文字，等 [`Self::order`] 拿它接在上文后面打分；排过一次、或者没有可排的就是 `None`，所以每次上屏只打一次分。
     pending: Option<String>,
+    pending_request: Option<PendingPrediction>,
     path: PathBuf,
     read_only: bool,
     overlay: SharedUserOverlay,
@@ -41,12 +50,14 @@ impl Prediction {
         Self {
             enabled,
             allowed: true,
+            deferred: false,
             pool: false,
             rows: Vec::new(),
             seeds: Vec::new(),
             personal: 0,
             spare: Vec::new(),
             pending: None,
+            pending_request: None,
             path,
             read_only,
             overlay,
@@ -55,12 +66,25 @@ impl Prediction {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.allowed
+    }
+
+    pub fn set_deferred(&mut self, deferred: bool) {
+        self.deferred = deferred;
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_request.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.seeds.clear();
         self.personal = 0;
         self.spare.clear();
         self.pending = None;
+        self.pending_request = None;
     }
 
     pub fn set_allowed(&mut self, allowed: bool) {
@@ -95,9 +119,46 @@ impl Prediction {
         personal: Option<&PersonalNgramStore>,
     ) {
         self.clear();
-        if !self.enabled || !self.allowed || !is_all_han(word) {
+        if !self.is_active() || !is_all_han(word) {
             return;
         }
+        if self.deferred {
+            self.pending_request = Some(PendingPrediction {
+                word: word.to_owned(),
+                pinyin: pinyin.to_owned(),
+                committed: committed.to_owned(),
+                previous: previous.to_owned(),
+            });
+            return;
+        }
+        self.populate(word, pinyin, committed, previous, personal);
+    }
+
+    pub fn flush(&mut self, personal: Option<&PersonalNgramStore>) -> bool {
+        let Some(request) = self.pending_request.take() else {
+            return false;
+        };
+        if !self.is_active() || !is_all_han(&request.word) {
+            return false;
+        }
+        self.populate(
+            &request.word,
+            &request.pinyin,
+            &request.committed,
+            &request.previous,
+            personal,
+        );
+        !self.rows.is_empty()
+    }
+
+    fn populate(
+        &mut self,
+        word: &str,
+        pinyin: &str,
+        committed: &str,
+        previous: &str,
+        personal: Option<&PersonalNgramStore>,
+    ) {
         // 词库在第一次联想时才打开，个人习惯行也要按词库的粗俗词表过滤，所以先打开它。
         if self.database.is_none() {
             let database =

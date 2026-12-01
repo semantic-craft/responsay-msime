@@ -603,6 +603,212 @@ fn next_word_prediction_reset_does_not_learn_across_the_discarded_context() {
     assert!(store.next_words("吃", 8).is_empty());
 }
 
+#[test]
+fn next_word_prediction_sync_default_populates_on_space_and_select() {
+    let fixture = prediction_fixture();
+    for use_space in [true, false] {
+        let mut session = fixture.session_with(|options| {
+            options.next_word_prediction = true;
+            options.learning = false;
+        });
+        type_text(&mut session, "chi");
+        let commit = if use_space {
+            session.command(Command::CommitCandidate)
+        } else {
+            session.select(0)
+        };
+        assert_eq!(commit.commit.as_deref(), Some("吃"));
+        assert!(!session.has_deferred_prediction());
+        let snapshot = session.snapshot();
+        assert!(snapshot.prediction);
+        assert_eq!(
+            snapshot
+                .candidates
+                .iter()
+                .map(|row| row.word.as_str())
+                .collect::<Vec<_>>(),
+            vec!["饭", "东西", "饭菜"]
+        );
+    }
+}
+
+#[test]
+fn deferred_next_word_prediction_flushes_identical_rows_and_chains() {
+    let fixture = prediction_fixture();
+    let mut sync_session = fixture.session_with(|options| {
+        options.next_word_prediction = true;
+        options.learning = false;
+    });
+    type_text(&mut sync_session, "chi");
+    assert_eq!(
+        sync_session
+            .command(Command::CommitCandidate)
+            .commit
+            .as_deref(),
+        Some("吃")
+    );
+    let expected_first = sync_session.snapshot().candidates;
+    assert_eq!(sync_session.select(0).commit.as_deref(), Some("饭"));
+    let expected_second = sync_session.snapshot().candidates;
+
+    for use_space in [true, false] {
+        let mut session = fixture.session_with(|options| {
+            options.next_word_prediction = true;
+            options.learning = false;
+        });
+        session.set_deferred_prediction(true);
+        type_text(&mut session, "chi");
+        let commit = if use_space {
+            session.command(Command::CommitCandidate)
+        } else {
+            session.select(0)
+        };
+        assert_eq!(commit.commit.as_deref(), Some("吃"));
+        assert!(session.has_deferred_prediction());
+        let before_flush = session.snapshot();
+        assert!(!before_flush.prediction);
+        assert!(before_flush.candidates.is_empty());
+
+        let revision_before = session.candidate_revision();
+        assert!(session.flush_deferred_prediction());
+        assert!(!session.has_deferred_prediction());
+        assert_eq!(session.candidate_revision(), revision_before + 1);
+        let after_flush = session.snapshot();
+        assert!(after_flush.prediction);
+        assert_eq!(after_flush.candidates, expected_first);
+
+        let chained = session.select(0);
+        assert_eq!(chained.commit.as_deref(), Some("饭"));
+        assert!(session.has_deferred_prediction());
+        let between_rounds = session.snapshot();
+        assert!(!between_rounds.prediction);
+        assert!(between_rounds.candidates.is_empty());
+
+        let revision_before_second = session.candidate_revision();
+        assert!(session.flush_deferred_prediction());
+        assert!(!session.has_deferred_prediction());
+        assert_eq!(session.candidate_revision(), revision_before_second + 1);
+        let after_second = session.snapshot();
+        assert!(after_second.prediction);
+        assert_eq!(after_second.candidates, expected_second);
+    }
+}
+
+#[test]
+fn deferred_next_word_prediction_clears_on_interruptions_without_bumping_revision() {
+    type Interruption = (&'static str, fn(&mut Session));
+    let fixture = prediction_fixture();
+    let interruptions: [Interruption; 9] = [
+        ("character", |s| {
+            s.character(b'n', false);
+        }),
+        ("command_backspace", |s| {
+            s.command(Command::Backspace);
+        }),
+        ("command_cancel", |s| {
+            s.command(Command::Cancel);
+        }),
+        ("command_commit_candidate", |s| {
+            s.command(Command::CommitCandidate);
+        }),
+        ("command_commit_raw", |s| {
+            s.command(Command::CommitRaw);
+        }),
+        ("punctuation", |s| {
+            s.punctuation(b',');
+        }),
+        ("reset_context", |s| {
+            s.reset_context();
+        }),
+        ("reset_cache", |s| {
+            s.reset_cache();
+        }),
+        ("disallow_prediction", |s| {
+            s.set_prediction_allowed(false);
+        }),
+    ];
+
+    for (label, interrupt) in interruptions {
+        let mut session = fixture.session_with(|options| {
+            options.next_word_prediction = true;
+            options.learning = false;
+        });
+        session.set_deferred_prediction(true);
+        type_text(&mut session, "chi");
+        assert_eq!(session.select(0).commit.as_deref(), Some("吃"));
+        assert!(session.has_deferred_prediction(), "{label}");
+
+        interrupt(&mut session);
+        assert!(!session.has_deferred_prediction(), "{label}");
+        let revision = session.candidate_revision();
+        assert!(!session.flush_deferred_prediction(), "{label}");
+        assert_eq!(session.candidate_revision(), revision, "{label}");
+        assert!(!session.snapshot().prediction, "{label}");
+    }
+}
+
+#[test]
+fn deferred_next_word_prediction_flushes_when_disabled_and_ignores_no_match_revision() {
+    let fixture = prediction_fixture();
+    let mut session = fixture.session_with(|options| {
+        options.next_word_prediction = true;
+        options.learning = false;
+    });
+    session.set_deferred_prediction(true);
+    type_text(&mut session, "chi");
+    assert_eq!(session.select(0).commit.as_deref(), Some("吃"));
+    assert!(session.has_deferred_prediction());
+    session.set_autocorrect_types(0);
+    session.set_english_mixed_candidates(false);
+    assert!(session.has_deferred_prediction());
+
+    let revision_before = session.candidate_revision();
+    session.set_deferred_prediction(false);
+    assert!(!session.has_deferred_prediction());
+    assert_eq!(session.candidate_revision(), revision_before + 1);
+    assert!(session.snapshot().prediction);
+    assert_eq!(words(&session), vec!["饭", "东西", "饭菜"]);
+
+    session.set_deferred_prediction(true);
+    type_text(&mut session, "ni");
+    assert_eq!(session.select(0).commit.as_deref(), Some("你"));
+    assert!(session.has_deferred_prediction());
+    let revision_no_match = session.candidate_revision();
+    assert!(!session.flush_deferred_prediction());
+    assert!(!session.has_deferred_prediction());
+    assert_eq!(session.candidate_revision(), revision_no_match);
+    assert!(!session.snapshot().prediction);
+    assert!(session.snapshot().candidates.is_empty());
+}
+
+#[test]
+fn deferred_next_word_prediction_defers_personal_ngram_lookup_until_flush() {
+    let fixture = prediction_fixture();
+    let mut session = fixture.session_with(|options| {
+        options.next_word_prediction = true;
+        options.learning = true;
+    });
+    session.set_deferred_prediction(true);
+    type_text(&mut session, "chi");
+    assert_eq!(session.select(0).commit.as_deref(), Some("吃"));
+    assert!(session.has_deferred_prediction());
+    assert!(!session.snapshot().prediction);
+
+    let store =
+        crate::user_dictionary::ngram_store::PersonalNgramStore::for_journal(&fixture.journal());
+    store
+        .record(&[crate::lattice::personal::PersonalTransition {
+            earlier: String::new(),
+            previous: "吃".into(),
+            word: "火锅".into(),
+            times: 3,
+        }])
+        .unwrap();
+
+    assert!(session.flush_deferred_prediction());
+    assert_eq!(words(&session)[0], "火锅");
+}
+
 impl Fixture {
     fn new(main_sql: &str) -> Self {
         let directory = tempfile::tempdir().expect("temporary directory");
