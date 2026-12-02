@@ -44,6 +44,8 @@ const SMALL_QUERY_KEY_BATCH: usize = 64;
 // 普通九宫格简拼最多取 64 行，小页先放栈上，较大扫描继续使用原堆页预算。
 const INLINE_JIANPIN_ROWS: usize = 64;
 
+const CHARACTER_READINGS_CACHE_CAPACITY: usize = 1024;
+
 /// The C++ returned an error code without text for these writes (QD:1502-1536); callers map the failure to their own diagnostic.
 const DICTIONARY_CLOSED: &str = "Pinyin dictionary is not open";
 const INVALID_DICTIONARY_KEY: &str = "Invalid pinyin dictionary key";
@@ -413,6 +415,9 @@ impl PinyinDatabase {
         if cache.0 != version {
             cache.1.clear();
             cache.0 = version;
+        }
+        if cache.1.len() >= CHARACTER_READINGS_CACHE_CAPACITY && !cache.1.contains_key(&first) {
+            cache.1.clear();
         }
         let base = cache.1.entry(first).or_insert_with(|| {
             let mut keys = Vec::new();
@@ -2358,6 +2363,25 @@ mod tests {
             values(&database.query_next_words("我想", "", 16)),
             ["司马懿"]
         );
+    }
+
+    #[test]
+    fn read_only_character_readings_cache_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[("tbl_1_y", "yi", "一", 100), ("tbl_1_d", "dao", "刀", 100)],
+        );
+        let database = PinyinDatabase::open_with_options(&path, true, SharedUserOverlay::default());
+        for offset in 0..1024 {
+            database.next_word_readings(char::from_u32(0x4e00 + offset).unwrap(), None, None);
+        }
+        assert_eq!(database.next_word_readings('一', None, None), ["yi"]);
+        assert_eq!(database.character_readings.lock().unwrap().1.len(), 1024);
+        assert_eq!(database.next_word_readings('刀', None, None), ["dao"]);
+        assert!(database.character_readings.lock().unwrap().1.len() <= 1024);
+        assert_eq!(database.character_readings.lock().unwrap().1.len(), 1);
+        assert_eq!(database.next_word_readings('一', None, None), ["yi"]);
     }
 
     #[test]
