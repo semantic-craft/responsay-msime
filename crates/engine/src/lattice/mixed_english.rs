@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use crate::dictionary::english::{takes_priority_slot, EnglishDictionary};
 use crate::dictionary::pinyin::PinyinDatabase;
-use crate::pinyin::autocorrect::autocorrect_cut_detail;
+use crate::pinyin::autocorrect::{autocorrect_cut_detail, autocorrect_cut_kbest};
 use crate::pinyin::segment::{
     cut_one_piece_min_segments, cut_pinyin_by_mode, is_complete_pinyin_input, CutMode,
 };
@@ -77,6 +77,7 @@ impl MixedEnglishLexicon {
         ("api", "API"),
         ("app", "App"),
         ("asr", "ASR"),
+        ("box", "box"),
         ("bug", "bug"),
         ("cd", "CD"),
         ("chrome", "Chrome"),
@@ -89,6 +90,7 @@ impl MixedEnglishLexicon {
         ("docker", "Docker"),
         ("email", "Email"),
         ("excel", "Excel"),
+        ("fix", "fix"),
         ("git", "Git"),
         ("github", "GitHub"),
         ("gpt", "GPT"),
@@ -105,11 +107,16 @@ impl MixedEnglishLexicon {
         ("kotlin", "Kotlin"),
         ("linux", "Linux"),
         ("llm", "LLM"),
+        ("log", "log"),
+        ("mac", "Mac"),
         ("macbook", "MacBook"),
         ("macos", "macOS"),
+        ("map", "map"),
         ("max", "Max"),
         ("mini", "Mini"),
+        ("net", "net"),
         ("ok", "OK"),
+        ("pay", "pay"),
         ("pdf", "PDF"),
         ("ppt", "PPT"),
         ("pr", "PR"),
@@ -122,8 +129,10 @@ impl MixedEnglishLexicon {
         ("sql", "SQL"),
         ("ssd", "SSD"),
         ("ssh", "SSH"),
+        ("sub", "sub"),
         ("swift", "Swift"),
         ("swiftui", "SwiftUI"),
+        ("tab", "tab"),
         ("test", "Test"),
         ("token", "Token"),
         ("tts", "TTS"),
@@ -197,6 +206,70 @@ struct MixedHyp {
 }
 
 pub(crate) fn decode_mixed_english_quanpin(
+    raw: &str,
+    database: &PinyinDatabase,
+    english_dict: Option<&EnglishDictionary>,
+    options: &LatticeOptions<'_>,
+    autocorrect_types: u32,
+) -> Vec<MixedSentenceCandidate> {
+    let literal = decode_mixed_english_literal(raw, database, english_dict, options);
+    if !literal.is_empty()
+        || autocorrect_types == 0
+        || !eligible_raw(raw)
+        || is_complete_pinyin_input(raw)
+    {
+        return literal;
+    }
+    let mut result = Vec::new();
+    for &(english, _) in MixedEnglishLexicon::CURATED {
+        if english.len() < 3 {
+            continue;
+        }
+        for (start, _) in raw.match_indices(english) {
+            let end = start + english.len();
+            for (left, right) in [(0, start), (end, raw.len())] {
+                let side = &raw[left..right];
+                let other = if left == 0 {
+                    &raw[end..]
+                } else {
+                    &raw[..start]
+                };
+                if side.is_empty()
+                    || side.len() > 20
+                    || is_complete_pinyin_input(side)
+                    || (!other.is_empty() && !is_complete_pinyin_input(other))
+                {
+                    continue;
+                }
+                for cut in autocorrect_cut_kbest(side, autocorrect_types, 8) {
+                    if cut.edge_count != 1 {
+                        continue;
+                    }
+                    let corrected = format!(
+                        "{}{}{}",
+                        &raw[..left],
+                        cut.into_syllables().concat(),
+                        &raw[right..]
+                    );
+                    for mut candidate in
+                        decode_mixed_english_literal(&corrected, database, english_dict, options)
+                    {
+                        candidate.item.pinyin = raw.into();
+                        candidate.item.corrected_from = raw.into();
+                        result.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+    result.sort_by_key(|candidate| std::cmp::Reverse(candidate.item.weight));
+    let mut seen = HashSet::new();
+    result.retain(|candidate| seen.insert(candidate.item.word.clone()));
+    result.truncate(2);
+    result
+}
+
+fn decode_mixed_english_literal(
     raw: &str,
     database: &PinyinDatabase,
     english_dict: Option<&EnglishDictionary>,
@@ -793,7 +866,7 @@ fn bilingual_collocation_bonus(
                 | "看下"
                 | "看一下"
         ) {
-            return 0.3;
+            return 2.0;
         }
     } else if prev_is_english
         && !curr_is_english

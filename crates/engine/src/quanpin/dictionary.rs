@@ -47,7 +47,7 @@ use crate::pinyin::syllables::{
     intact_pinyin_set, is_intact, is_prefix, normalize_umlaut_aliases,
     sparse_pinyin_fallback_segments, MAX_SYLLABLE_LENGTH,
 };
-use crate::pinyin::typos::keys_adjacent;
+use crate::pinyin::typos::{keys_adjacent, syllable_typos, SyllableTypoKind};
 use crate::shared_string::SharedString;
 use crate::text::{count_han_chars, last_characters};
 use crate::time::Instant;
@@ -1170,7 +1170,7 @@ impl QuanpinDictionary {
                         .filter(|s| s.iter().any(Option::is_some))
                         .zip(key_geometry)
                     {
-                        resolve_series_query_with_touch(
+                        resolve_long_tail_query(
                             raw,
                             segments,
                             types,
@@ -1179,7 +1179,7 @@ impl QuanpinDictionary {
                             &touch_tuning,
                         )
                     } else {
-                        resolve_series_query(raw, segments, types)
+                        resolve_long_tail_query(raw, segments, types, &[], None, &touch_tuning)
                     }
                 },
                 |resolution| {
@@ -1327,6 +1327,7 @@ impl QuanpinDictionary {
                 types,
                 &mut result,
             );
+            self.promote_short_omission(raw, &segments, types, &mut result);
             if segments.len() >= 4 {
                 demote_compound_phrase_extensions(
                     &mut result,
@@ -1379,6 +1380,85 @@ impl QuanpinDictionary {
         projected
     }
 
+    fn promote_short_omission(
+        &self,
+        raw: &str,
+        segments: &[String],
+        types: u32,
+        result: &mut Vec<WordItem>,
+    ) {
+        if !self.sentence_association.word_lattice
+            || types & autocorrect_type::MISSING_OR_EXTRA == 0
+            || segments.len() != 2
+            || raw.contains('\'')
+            || !has_only_complete_pinyin_segments(segments)
+        {
+            return;
+        }
+        let literal_weight = self
+            .database
+            .query_lattice_span(segments, 1)
+            .first()
+            .map_or(0, |row| row.weight);
+        if literal_weight > 2_000 {
+            return;
+        }
+        let mut cuts = Vec::new();
+        for (index, segment) in segments.iter().enumerate() {
+            for typo in syllable_typos(segment) {
+                if typo.kind != SyllableTypoKind::MissingOrExtra
+                    || typo.syllable.len() != segment.len() + 1
+                {
+                    continue;
+                }
+                let mut corrected = segments.to_vec();
+                corrected[index] = typo.syllable.clone();
+                cuts.push(corrected);
+            }
+        }
+        let options = self.sentence_tables.options(self.sentence_alternatives);
+        let Some(row) = self
+            .database
+            .query_exact_segmentations_keyed_flat(&cuts, 32)
+            .into_iter()
+            .find(|row| {
+                row.weight >= 250_000
+                    && row.weight >= literal_weight.max(1).saturating_mul(500)
+                    && count_han_chars(&row.value) == 2
+                    && !options.offensive.is_offensive(&row.value)
+                    && result.first().is_none_or(|literal| {
+                        let literal_score = if literal.sentence_association {
+                            literal.weight as f64 / 1000.0
+                        } else {
+                            crate::lattice::decode::edge_log_prob(
+                                literal.weight,
+                                count_han_chars(&literal.word),
+                                &options,
+                            )
+                        };
+                        crate::lattice::decode::edge_log_prob(row.weight, 2, &options)
+                            > literal_score + 4.0
+                    })
+            })
+        else {
+            return;
+        };
+        if let Some(index) = result.iter().position(|item| item.word == row.value) {
+            let candidate = result.remove(index);
+            result.insert(0, candidate);
+        } else {
+            let mut candidate = WordItem::new(
+                raw,
+                row.value,
+                row.weight,
+                CandidateSource::Database,
+                row.key,
+            );
+            candidate.corrected_from = raw.into();
+            result.insert(0, candidate);
+        }
+    }
+
     fn inject_mixed_english(&mut self, raw: &str, result: &mut Vec<WordItem>) {
         if !self.english_mixed_candidates || !self.sentence_association.word_lattice {
             return;
@@ -1399,6 +1479,7 @@ impl QuanpinDictionary {
             &self.database,
             Some(english_dict),
             &options,
+            self.current_autocorrect_types,
         );
         crate::lattice::mixed_english::merge_mixed_english_candidates(result, mixed);
     }
@@ -2558,7 +2639,7 @@ impl QuanpinDictionary {
                     .filter(|s| s.iter().any(Option::is_some))
                     .zip(key_geometry)
                 {
-                    resolve_series_query_with_touch(
+                    resolve_long_tail_query(
                         raw,
                         &segments,
                         types,
@@ -2567,7 +2648,7 @@ impl QuanpinDictionary {
                         &touch_tuning,
                     )
                 } else {
-                    resolve_series_query(raw, &segments, types)
+                    resolve_long_tail_query(raw, &segments, types, &[], None, &touch_tuning)
                 }
             },
             project,
@@ -3307,6 +3388,74 @@ fn path_cache_key<'a>(raw: &'a str, segmentation: &'a str) -> &'a str {
     }
 }
 
+fn resolve_long_tail_query(
+    raw: &str,
+    segments: &[String],
+    types: u32,
+    touches: &[Option<KeyTouch>],
+    geometry: Option<&KeyGeometry>,
+    tuning: &TouchTuning,
+) -> SeriesResolution {
+    let result = if geometry.is_some() {
+        resolve_series_query_with_touch(raw, segments, types, touches, geometry, tuning)
+    } else {
+        resolve_series_query(raw, segments, types)
+    };
+    if raw.len() <= 64
+        || raw.len() > 128
+        || raw.contains('\'')
+        || types == 0
+        || has_only_complete_pinyin_segments(segments)
+    {
+        return result;
+    }
+    let mut attempts = 0;
+    for split in (raw.len().saturating_sub(64)..raw.len()).rev() {
+        if !raw.is_char_boundary(split) {
+            continue;
+        }
+        let prefix = crate::pinyin::segment::cut_one_piece_min_segments(&raw[..split], true);
+        if prefix.is_empty() || !has_only_complete_pinyin_segments(&prefix) {
+            continue;
+        }
+        if prefix
+            .last()
+            .is_some_and(|last| is_intact(&format!("{last}{}", raw.as_bytes()[split] as char)))
+        {
+            continue;
+        }
+        attempts += 1;
+        if attempts > 8 {
+            break;
+        }
+        let tail = crate::pinyin::segment::cut_one_piece_min_segments(&raw[split..], true);
+        let mut corrected = resolve_series_query_with_touch(
+            &raw[split..],
+            &tail,
+            types,
+            touches.get(split..).unwrap_or_default(),
+            geometry,
+            tuning,
+        );
+        if !corrected.corrected_input {
+            continue;
+        }
+        for cut in std::iter::once(&mut corrected.corrected)
+            .chain(corrected.alternative_corrected_cuts.iter_mut())
+            .chain(corrected.costlier_corrected_cuts.iter_mut())
+        {
+            cut.splice(0..0, prefix.iter().cloned());
+        }
+        corrected.segmentation = join_segments(&corrected.corrected);
+        corrected.cache_key = format!(
+            "C:{}",
+            series_cache_key(raw, &corrected.segmentation, types)
+        );
+        return corrected;
+    }
+    result
+}
+
 /// 自动切分的冷副本先写入备忘，别名规范化只修改返回值，保留原有缓存容量与内容。
 fn resolve_cached_segments(
     cache: &mut FifoCache<String, Vec<String>>,
@@ -3830,3 +3979,28 @@ mod online_cache_update_tests;
 #[cfg(test)]
 #[path = "dictionary/online_beam_context_tests.rs"]
 mod online_beam_context_tests;
+
+#[cfg(test)]
+#[test]
+fn audit_long_tail_preserves_complete_syllable_boundaries() {
+    let raw = format!("{}wobangwouanchang", "shijian".repeat(9));
+    let result = resolve_long_tail_query(
+        &raw,
+        &[],
+        autocorrect_type::TRANSPOSITION
+            | autocorrect_type::NEIGHBOR
+            | autocorrect_type::MISSING_OR_EXTRA,
+        &[],
+        None,
+        &TouchTuning::default(),
+    );
+    assert!(result.corrected_input);
+    let prefix: Vec<String> = (0..9)
+        .flat_map(|_| ["shi".to_owned(), "jian".to_owned()])
+        .collect();
+    assert!(
+        result.corrected.starts_with(&prefix),
+        "{}",
+        result.segmentation
+    );
+}

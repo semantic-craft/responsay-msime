@@ -405,13 +405,18 @@ pub(crate) fn colloquial_transition_bonus(
 }
 
 pub(crate) fn colloquial_continuation_bonus(prefix: &str, next: &str) -> f64 {
-    const REQUEST_HELPERS: &[&str] = &[
-        "请帮我",
-        "别忘了",
-        "帮我们",
+    if is_request_helper(prefix) && is_spoken_request_action(next) {
+        return 7.5;
+    }
+    0.0
+}
+
+fn is_request_helper(word: &str) -> bool {
+    [
         "帮我",
         "帮他",
         "帮她",
+        "帮我们",
         "帮忙",
         "替我",
         "给我",
@@ -419,34 +424,10 @@ pub(crate) fn colloquial_continuation_bonus(prefix: &str, next: &str) -> f64 {
         "顺便",
         "顺手",
         "记得",
-    ];
-    if REQUEST_HELPERS
-        .iter()
-        .any(|helper| prefix.ends_with(helper))
-        && is_spoken_request_action(next)
-    {
-        return 7.5;
-    }
-    0.0
-}
-
-fn is_request_helper(word: &str) -> bool {
-    matches!(
-        word,
-        "帮我"
-            | "帮他"
-            | "帮她"
-            | "帮我们"
-            | "帮忙"
-            | "替我"
-            | "给我"
-            | "请帮我"
-            | "麻烦"
-            | "顺便"
-            | "顺手"
-            | "记得"
-            | "别忘了"
-    )
+        "别忘了",
+    ]
+    .iter()
+    .any(|helper| word.ends_with(helper))
 }
 
 fn is_spoken_request_action(word: &str) -> bool {

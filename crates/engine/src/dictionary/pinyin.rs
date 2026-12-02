@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rusqlite::{params_from_iter, Connection, OpenFlags, Row};
 
-use super::overlay::{PinyinOverlayRow, PinyinTableOverlay, SharedUserOverlay};
+use super::overlay::{PinyinOverlayRow, PinyinTableOverlay, SharedUserOverlay, UserOverlayData};
 use super::{column_i64, column_text, sql_limit, DictRow};
 use crate::error::{EngineError, Result};
 use crate::format::{
@@ -43,9 +44,13 @@ const SMALL_QUERY_KEY_BATCH: usize = 64;
 // 普通九宫格简拼最多取 64 行，小页先放栈上，较大扫描继续使用原堆页预算。
 const INLINE_JIANPIN_ROWS: usize = 64;
 
+const CHARACTER_READINGS_CACHE_CAPACITY: usize = 1024;
+
 /// The C++ returned an error code without text for these writes (QD:1502-1536); callers map the failure to their own diagnostic.
 const DICTIONARY_CLOSED: &str = "Pinyin dictionary is not open";
 const INVALID_DICTIONARY_KEY: &str = "Invalid pinyin dictionary key";
+
+type CharacterReadings = (Option<i64>, HashMap<char, Vec<String>>);
 
 pub struct PinyinDatabase {
     connection: Option<Connection>,
@@ -53,6 +58,7 @@ pub struct PinyinDatabase {
     data_version: Option<i64>,
     overlay: SharedUserOverlay,
     overlay_generation: u64,
+    character_readings: Mutex<CharacterReadings>,
 }
 
 struct ReadTransactionGuard<'a>(&'a PinyinDatabase);
@@ -83,6 +89,7 @@ impl PinyinDatabase {
             data_version: None,
             overlay,
             overlay_generation,
+            character_readings: Mutex::default(),
         };
         // The reference constructor records the version, so the first poll after opening already compares (QD:268).
         let _ = database.sqlite_data_version_changed();
@@ -314,24 +321,21 @@ impl PinyinDatabase {
         rows
     }
 
-    /// 上屏后的词库续词：先限定完整读音和汉字前缀，再按权重取未上屏的后缀。只遍历对应的索引范围，不反查整份词库。
     pub fn query_next_words(&self, word: &str, pinyin: &str, limit: usize) -> Vec<DictRow> {
-        let segments: Vec<String> = pinyin.split('\'').map(str::to_owned).collect();
         if !self.is_open()
-            || !crate::text::is_all_han(word)
-            || segments.len() != word.chars().count()
-            || !has_only_complete_pinyin_segments(&segments)
+            || !word.chars().next_back().is_some_and(crate::text::is_han)
             || limit == 0
         {
             return Vec::new();
         }
+        let segments: Vec<String> = pinyin.split('\'').map(str::to_owned).collect();
+        let complete = !pinyin.is_empty() && has_only_complete_pinyin_segments(&segments);
+        if !pinyin.is_empty() && !complete {
+            return Vec::new();
+        }
+        let known =
+            complete && segments.len() == word.chars().count() && crate::text::is_all_han(word);
         let limit = limit.min(32);
-        let prefix = longer_phrase_prefix(&segments);
-        let upper = key_prefix_upper_bound(&prefix);
-        let initial = segments[0].as_bytes()[0];
-        let mut result = Vec::new();
-        let has_overlay = self.overlay.has_pinyin();
-        let char_count = word.chars().count() as i64;
         let read_guard = self
             .connection
             .as_ref()
@@ -340,45 +344,188 @@ impl PinyinDatabase {
                 self.begin_read();
                 ReadTransactionGuard(self)
             });
+        let overlay_guard = self.overlay.has_pinyin().then(|| self.overlay.read());
+        let overlay = overlay_guard.as_deref();
+        let version = if known || self.read_only {
+            None
+        } else {
+            self.data_version()
+        };
+        let mut result = if known {
+            self.query_next_word_prefix(word, pinyin, limit, overlay)
+        } else {
+            Vec::new()
+        };
+        let suffix: String = word
+            .chars()
+            .rev()
+            .take_while(|c| crate::text::is_han(*c))
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let offsets: Vec<usize> = suffix.char_indices().map(|(offset, _)| offset).collect();
+        for offset in offsets {
+            if result.len() >= limit {
+                break;
+            }
+            let seed = &suffix[offset..];
+            let count = seed.chars().count();
+            if known && seed == word {
+                continue;
+            }
+            let readings = if known {
+                vec![join_segments(&segments[segments.len() - count..])]
+            } else {
+                self.next_word_readings(seed.chars().next().unwrap(), version, overlay)
+            };
+            let mut rows = Vec::new();
+            for reading in readings {
+                rows.extend(self.query_next_word_prefix(seed, &reading, 32, overlay));
+            }
+            rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
+            for row in rows {
+                let key: Vec<String> = row.key.split('\'').map(str::to_owned).collect();
+                if key.len() != row.value.chars().count()
+                    || !has_only_complete_pinyin_segments(&key)
+                    || !self.next_word_exists(&row.key, &row.value, overlay)
+                    || result.iter().any(|word| word.value == row.value)
+                {
+                    continue;
+                }
+                result.push(row);
+                if result.len() == limit {
+                    break;
+                }
+            }
+        }
+        drop(read_guard);
+        result
+    }
+
+    fn next_word_readings(
+        &self,
+        first: char,
+        version: Option<i64>,
+        overlay: Option<&UserOverlayData>,
+    ) -> Vec<String> {
+        let value = first.to_string();
+        let mut cache = self.character_readings.lock().expect("读音缓存");
+        if cache.0 != version {
+            cache.1.clear();
+            cache.0 = version;
+        }
+        if cache.1.len() >= CHARACTER_READINGS_CACHE_CAPACITY && !cache.1.contains_key(&first) {
+            cache.1.clear();
+        }
+        let base = cache.1.entry(first).or_insert_with(|| {
+            let mut keys = Vec::new();
+            for initial in SHIPPED_INITIALS.bytes() {
+                let Some(table) = quanpin_table(1, initial) else { continue; };
+                let sql = format!("SELECT key, value, weight FROM \"{table}\" WHERE value=?1 ORDER BY weight DESC LIMIT 8");
+                keys.extend(self.rows(&sql, [value.as_str()], Some(8)).into_iter().filter(|row| is_intact(&row.key)).map(|row| row.key));
+            }
+            keys
+        });
+        let mut readings = base.clone();
+        drop(cache);
+        if let Some(overlay) = overlay {
+            readings.retain(|key| {
+                quanpin_table(1, key.as_bytes()[0])
+                    .and_then(|table| overlay.pinyin.get(&table))
+                    .is_none_or(|table| !table.is_deleted(key, &value))
+            });
+            readings.extend(
+                overlay
+                    .pinyin
+                    .values()
+                    .flat_map(|table| table.upserts.iter())
+                    .filter(|row| row.value == value && is_intact(&row.key))
+                    .map(|row| row.key.clone()),
+            );
+        }
+        readings.sort();
+        readings.dedup();
+        readings
+    }
+
+    fn next_word_exists(&self, key: &str, value: &str, overlay: Option<&UserOverlayData>) -> bool {
+        let Some((table, _)) = word_key_table(key) else {
+            return false;
+        };
+        if let Some(overlay) = overlay.and_then(|data| data.pinyin.get(&table)) {
+            if overlay.is_deleted(key, value) {
+                return false;
+            }
+            if overlay.has_upsert(key, value) {
+                return true;
+            }
+        }
+        let sql = format!("SELECT 1 FROM \"{table}\" WHERE key=?1 AND value=?2 LIMIT 1");
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.prepare_cached(&sql).ok())
+            .is_some_and(|mut statement| statement.exists((key, value)).unwrap_or(false))
+    }
+
+    /// 上屏后的词库续词：先限定完整读音和汉字前缀，再按权重取未上屏的后缀。只遍历对应的索引范围，不反查整份词库。
+    fn query_next_word_prefix(
+        &self,
+        word: &str,
+        pinyin: &str,
+        limit: usize,
+        overlay: Option<&UserOverlayData>,
+    ) -> Vec<DictRow> {
+        let segments: Vec<String> = pinyin.split('\'').map(str::to_owned).collect();
+        let limit = limit.min(32);
+        let prefix = longer_phrase_prefix(&segments);
+        let upper = key_prefix_upper_bound(&prefix);
+        let initial = segments[0].as_bytes()[0];
+        let mut result = Vec::new();
+        let char_count = word.chars().count() as i64;
         // 编号表之后只有一个溢出桶；同一词面有多条读音时在 LIMIT 前去重，避免吞掉后面的建议。
-        for size in segments.len() + 1..=MAXIMUM_NUMBERED_SYLLABLES.max(segments.len()) + 1 {
+        for size in
+            char_count as usize + 1..=MAXIMUM_NUMBERED_SYLLABLES.max(char_count as usize) + 1
+        {
             let Some(table) = quanpin_table(size, initial) else {
                 continue;
             };
-            if has_overlay {
-                let guard = self.overlay.read();
-                if let Some(table_overlay) = guard.pinyin.get(&table) {
-                    let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
-                    let sql = format!(
-                        "SELECT key, value, weight FROM \"{table}\" \
+            if let Some(table_overlay) = overlay.and_then(|data| data.pinyin.get(&table)) {
+                let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
+                let sql = format!(
+                    "SELECT key, value, weight FROM \"{table}\" \
                          WHERE key>=?1 AND key<?2 AND substr(value,1,?3)=?4 \
                          AND length(value)>?3 ORDER BY weight DESC, value LIMIT ?5"
-                    );
-                    let base = self.rows(
-                        &sql,
-                        rusqlite::params![prefix, upper, char_count, word, fetch_limit as i64],
-                        Some(limit),
-                    );
-                    let merged =
-                        merge_pinyin_overlay_rows(base, table_overlay, usize::MAX, |row| {
-                            row.key.as_str() >= prefix.as_str()
-                                && row.key.as_str() < upper.as_str()
-                                && row.value.starts_with(word)
-                                && row.value.len() > word.len()
-                        });
-                    for mut row in merged {
-                        let Some(suffix) = row.value.strip_prefix(word) else {
-                            continue;
-                        };
-                        if !crate::text::is_all_han(suffix) {
-                            continue;
-                        }
-                        row.value = suffix.to_owned();
-                        row.key = row.key.strip_prefix(&prefix).unwrap_or_default().to_owned();
-                        result.push(row);
+                );
+                let base = self.rows(
+                    &sql,
+                    rusqlite::params![prefix, upper, char_count, word, fetch_limit as i64],
+                    Some(limit),
+                );
+                let merged = merge_pinyin_overlay_rows(base, table_overlay, usize::MAX, |row| {
+                    row.key.as_str() >= prefix.as_str()
+                        && row.key.as_str() < upper.as_str()
+                        && row.value.starts_with(word)
+                        && row.value.len() > word.len()
+                });
+                for mut row in merged {
+                    let Some(suffix) = row.value.strip_prefix(word) else {
+                        continue;
+                    };
+                    if !crate::text::is_all_han(suffix) {
+                        continue;
                     }
-                    continue;
+                    row.value = suffix.to_owned();
+                    row.key = row
+                        .key
+                        .split('\'')
+                        .skip(char_count as usize)
+                        .collect::<Vec<_>>()
+                        .join("'");
+                    result.push(row);
                 }
+                continue;
             }
             let sql = format!(
                 "SELECT MIN(key), value, MAX(weight) FROM \"{table}\" \
@@ -397,11 +544,15 @@ impl PinyinDatabase {
                     continue;
                 }
                 row.value = suffix.to_owned();
-                row.key = row.key.strip_prefix(&prefix).unwrap_or_default().to_owned();
+                row.key = row
+                    .key
+                    .split('\'')
+                    .skip(char_count as usize)
+                    .collect::<Vec<_>>()
+                    .join("'");
                 result.push(row);
             }
         }
-        drop(read_guard);
         result.sort_by(|left, right| {
             right
                 .weight
@@ -921,6 +1072,7 @@ impl PinyinDatabase {
             data_version: None,
             overlay: SharedUserOverlay::default(),
             overlay_generation: 0,
+            character_readings: Mutex::default(),
         };
         database.find_weight(key, value).is_some()
     }
@@ -939,6 +1091,9 @@ impl PinyinDatabase {
         connection
             .prepare_cached(&insert_word_sql(&table))?
             .execute((key, jp.as_str(), value, INSERTED_WEIGHT))?;
+        if syllables == 1 {
+            self.character_readings.lock().expect("读音缓存").1.clear();
+        }
         Ok(())
     }
 
@@ -2142,6 +2297,186 @@ mod tests {
             .is_empty());
         assert!(database.query_longer_phrases(&segments, 0, 12).is_empty());
         assert!(database.query_longer_phrases(&segments, 3, 0).is_empty());
+    }
+
+    #[test]
+    fn audit_prediction_keeps_low_ranked_homophones() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[
+                ("tbl_1_x", "xiang", "想", 100),
+                ("tbl_4_x", "xiang'si'ma'yi", "想司马懿", 100),
+            ],
+        );
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TABLE tbl_3_s(key TEXT,jp TEXT,value TEXT,weight INTEGER); CREATE INDEX idx_3_s ON tbl_3_s(key);").unwrap();
+        for index in 0..40 {
+            connection
+                .execute(
+                    "INSERT INTO tbl_3_s VALUES(?1,'smy',?2,?3)",
+                    rusqlite::params![
+                        "si'ma'yi",
+                        format!("甲乙{}", char::from_u32(0x4e00 + index).unwrap()),
+                        1000 + index
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO tbl_3_s VALUES('si''ma''yi','smy','司马懿',1)",
+                [],
+            )
+            .unwrap();
+        let database = PinyinDatabase::open(&path);
+        assert_eq!(
+            values(&database.query_next_words("我想", "", 16)),
+            ["司马懿"]
+        );
+        let mut hidden = UserOverlayData::default();
+        hidden
+            .pinyin
+            .entry("tbl_3_s".into())
+            .or_default()
+            .deleted
+            .insert(super::super::overlay::OverlayPair(
+                "si'ma'yi".into(),
+                "司马懿".into(),
+            ));
+        database.overlay.replace(hidden);
+        assert!(database.query_next_words("我想", "", 16).is_empty());
+        let mut restored = UserOverlayData::default();
+        restored
+            .pinyin
+            .entry("tbl_3_s".into())
+            .or_default()
+            .upserts
+            .push(PinyinOverlayRow {
+                key: "si'ma'yi".into(),
+                jp: "smy".into(),
+                value: "司马懿".into(),
+                weight: 1,
+            });
+        database.overlay.replace(restored);
+        assert_eq!(
+            values(&database.query_next_words("我想", "", 16)),
+            ["司马懿"]
+        );
+    }
+
+    #[test]
+    fn read_only_character_readings_cache_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[("tbl_1_y", "yi", "一", 100), ("tbl_1_d", "dao", "刀", 100)],
+        );
+        let database = PinyinDatabase::open_with_options(&path, true, SharedUserOverlay::default());
+        for offset in 0..1024 {
+            database.next_word_readings(char::from_u32(0x4e00 + offset).unwrap(), None, None);
+        }
+        assert_eq!(database.next_word_readings('一', None, None), ["yi"]);
+        assert_eq!(database.character_readings.lock().unwrap().1.len(), 1024);
+        assert_eq!(database.next_word_readings('刀', None, None), ["dao"]);
+        assert!(database.character_readings.lock().unwrap().1.len() <= 1024);
+        assert_eq!(database.character_readings.lock().unwrap().1.len(), 1);
+        assert_eq!(database.next_word_readings('一', None, None), ["yi"]);
+    }
+
+    #[test]
+    fn audit_repeated_prediction_does_not_rescan_character_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[
+                ("tbl_1_s", "shou", "手", 100),
+                ("tbl_1_s", "shi", "是", 100),
+                ("tbl_4_s", "shou'ji'ke'yi", "手机可以", 100),
+                ("tbl_2_k", "ke'yi", "可以", 100),
+            ],
+        );
+        let database = PinyinDatabase::open(&path);
+        let sql = "SELECT key, value, weight FROM \"tbl_1_s\" WHERE value=?1 ORDER BY weight DESC LIMIT 8";
+        assert_eq!(
+            values(&database.query_next_words("iPhone手机", "", 1)),
+            ["可以"]
+        );
+        let before = database
+            .connection
+            .as_ref()
+            .unwrap()
+            .prepare_cached(sql)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::FullscanStep);
+        assert!(before > 0);
+        assert_eq!(
+            values(&database.query_next_words("iPhone手机", "", 1)),
+            ["可以"]
+        );
+        let after = database
+            .connection
+            .as_ref()
+            .unwrap()
+            .prepare_cached(sql)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::FullscanStep);
+        assert_eq!(after, before);
+        assert!(database.query_next_words("手手", "", 1).is_empty());
+        let repeated = database
+            .connection
+            .as_ref()
+            .unwrap()
+            .prepare_cached(sql)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::FullscanStep);
+        assert_eq!(repeated, before);
+        let mut hidden = UserOverlayData::default();
+        hidden
+            .pinyin
+            .entry("tbl_1_s".into())
+            .or_default()
+            .deleted
+            .insert(super::super::overlay::OverlayPair(
+                "shou".into(),
+                "手".into(),
+            ));
+        database.overlay.replace(hidden);
+        assert!(database.query_next_words("手机", "", 1).is_empty());
+        database.overlay.replace(UserOverlayData::default());
+        assert_eq!(values(&database.query_next_words("手机", "", 1)), ["可以"]);
+    }
+
+    #[test]
+    fn a5_suffix_backoff_without_reading_and_after_four_char_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[
+                ("tbl_1_p", "ping", "苹", 100),
+                ("tbl_1_g", "guo", "果", 100),
+                ("tbl_1_s", "shou", "手", 100),
+                ("tbl_1_j", "ji", "机", 100),
+                ("tbl_2_s", "shou'ji", "手机", 200),
+                ("tbl_2_k", "ke'yi", "可以", 100),
+                ("tbl_2_y", "yi'zi", "椅子", 100),
+                ("tbl_2_p", "ping'guo", "苹果", 100),
+                ("tbl_4_s", "shou'ji'ke'yi", "手机可以", 1000),
+                ("tbl_4_s", "shou'ji'yi'zi", "手机椅子", 900),
+                ("tbl_3_s", "shou'ji'yi", "手机椅", 5000),
+            ],
+        );
+        let database = PinyinDatabase::open(&path);
+        for (word, pinyin) in [
+            ("手机", ""),
+            ("苹果手机", "ping'guo'shou'ji"),
+            ("iPhone手机", ""),
+            ("苹果手机", "ping'guo"),
+        ] {
+            let rows = database.query_next_words(word, pinyin, 16);
+            assert_eq!(values(&rows), ["可以", "椅子"], "{word}/{pinyin}");
+            assert_eq!(rows[0].key, "ke'yi");
+        }
     }
 
     #[test]

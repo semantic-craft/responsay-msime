@@ -10,10 +10,10 @@ use crate::text::is_all_han;
 use crate::types::{CandidateSource, WordItem};
 use crate::user_dictionary::ngram_store::PersonalNgramStore;
 
-const LIMIT: usize = 8;
+const LIMIT: usize = 16;
 
-/// 打开候选池（[`Prediction::set_pool`]）时词库续写多取到几条，模型排过之后仍只给 [`LIMIT`] 条。与 `PinyinDatabase::query_next_words` 每张表的上限相同。
-pub(super) const POOL: usize = 32;
+/// 打开候选池（[`Prediction::set_pool`]）时词库续写多取到几条，模型排过之后仍只给 [`LIMIT`] 条。
+pub(super) const POOL: usize = 24;
 
 struct PendingPrediction {
     word: String,
@@ -119,7 +119,7 @@ impl Prediction {
         personal: Option<&PersonalNgramStore>,
     ) {
         self.clear();
-        if !self.is_active() || !is_all_han(word) {
+        if !self.is_active() || !word.chars().next_back().is_some_and(crate::text::is_han) {
             return;
         }
         if self.deferred {
@@ -138,7 +138,13 @@ impl Prediction {
         let Some(request) = self.pending_request.take() else {
             return false;
         };
-        if !self.is_active() || !is_all_han(&request.word) {
+        if !self.is_active()
+            || !request
+                .word
+                .chars()
+                .next_back()
+                .is_some_and(crate::text::is_han)
+        {
             return false;
         }
         self.populate(
@@ -181,9 +187,6 @@ impl Prediction {
             }
         }
         self.personal = self.rows.len();
-        if pinyin.is_empty() {
-            return;
-        }
         let Some(database) = self.database.as_ref() else {
             return;
         };
@@ -191,7 +194,11 @@ impl Prediction {
         let rows = database.query_next_words(word, pinyin, limit);
         for row in rows {
             let seed_word = format!("{word}{}", row.value);
-            let seed_pinyin = format!("{pinyin}'{}", row.key);
+            let seed_pinyin = if pinyin.is_empty() {
+                String::new()
+            } else {
+                format!("{pinyin}'{}", row.key)
+            };
             self.push(&row.value, &row.key, row.weight, seed_word, seed_pinyin);
         }
         if self.pool

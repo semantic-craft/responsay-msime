@@ -1,9 +1,8 @@
-//! 上屏后联想经逐键打分器排序：只在挂了排一池仍在逐键预算之内的打分器（`scores_prediction_pool_within_keystroke_budget`）时多取候选池、排过之后仍是 8 行，座位就是引擎的下标，选中哪一行上屏的就是哪一行；不报这一条的打分器（随包模型、退到 6x256 的 ONNX 后端）挂着时联想与没挂时逐行相同。
+//! 上屏后联想经逐键打分器排序：只在挂了排一池仍在逐键预算之内的打分器（`scores_prediction_pool_within_keystroke_budget`）时多取候选池、排过之后最多 16 行，座位就是引擎的下标，选中哪一行上屏的就是哪一行；不报这一条的打分器（随包模型、退到 6x256 的 ONNX 后端）挂着时联想与没挂时逐行相同。
 
 use super::*;
 use std::sync::Mutex;
 
-/// 「吃」之后 11 条词库续写，按词频是 饭 好 喝 药 苦 亏 惊 力 素 醋 东西。
 const POOL_DICTIONARY: &str = "CREATE TABLE tbl_1_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);
 INSERT INTO tbl_1_c VALUES('chi','c','吃',1000);
 CREATE TABLE tbl_2_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);
@@ -19,10 +18,11 @@ INSERT INTO tbl_2_c VALUES('chi''su','cs','吃素',60);
 INSERT INTO tbl_2_c VALUES('chi''cu','cc','吃醋',55);
 CREATE TABLE tbl_3_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);
 INSERT INTO tbl_3_c VALUES('chi''dong''xi','cdx','吃东西',50);
+INSERT INTO tbl_2_c VALUES('chi''rou','cr','吃肉',45),('chi''mian','cm','吃面',40),('chi''cai','cc','吃菜',35),('chi''tang','ct','吃糖',30),('chi''yu','cy','吃鱼',25),('chi''xia','cx','吃虾',24),('chi''dan','cd','吃蛋',23),('chi''gua','cg','吃瓜',22),('chi''mi','cm','吃米',21),('chi''zhou','cz','吃粥',20),('chi''bing','cb','吃饼',19),('chi''dou','cd','吃豆',18),('chi''guo','cg','吃果',17),('chi''li','cl','吃梨',16);
 CREATE TABLE tbl_1_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);
 INSERT INTO tbl_1_w VALUES('wo','w','我',1000);";
 
-const BY_WEIGHT: [&str; 8] = ["饭", "好", "喝", "药", "苦", "亏", "惊", "力"];
+const BY_WEIGHT: [&str; 9] = ["饭", "好", "喝", "药", "苦", "亏", "惊", "力", "素"];
 
 type Calls = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
@@ -166,7 +166,7 @@ fn a_scorer_orders_the_dictionary_pool_against_the_committed_text() {
     commit_chi(&mut runtime);
     assert_eq!(
         texts(&runtime),
-        ["醋", "东西", "饭", "好", "喝", "药", "苦", "亏"]
+        ["醋", "东西", "饭", "好", "喝", "药", "苦", "亏", "惊"]
     );
     // 一次上屏只打一次分，上文是之前写下的 今天 接上刚上屏的 吃。
     assert_eq!(prediction_contexts(&calls), ["今天吃"]);
@@ -348,7 +348,7 @@ fn a_deferred_scorer_still_orders_prediction() {
     commit_chi(&mut deferred);
     assert_eq!(
         texts(&deferred),
-        ["醋", "东西", "饭", "好", "喝", "药", "苦", "亏"]
+        ["醋", "东西", "饭", "好", "喝", "药", "苦", "亏", "惊"]
     );
     assert_eq!(prediction_contexts(&calls), ["今天吃"]);
     // 换了词库代次也一样。
@@ -383,4 +383,27 @@ fn a_replaced_engine_keeps_the_pool_closed_for_a_slow_scorer() {
     commit_chi(&mut runtime);
     assert_eq!(texts(&runtime), BY_WEIGHT);
     assert!(prediction_contexts(&calls).is_empty());
+}
+
+#[test]
+fn prediction_pool_is_bounded_to_twenty_four_and_shows_sixteen() {
+    let (scorer, calls) = stub(&[("果", 0.0), ("梨", 1.0)]);
+    let directory = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(engine(directory.path()), 9).unwrap();
+    runtime.focus(true).unwrap();
+    runtime.set_candidate_scorer(Some(scorer));
+    runtime.seed_context("今天");
+    commit_chi(&mut runtime);
+    assert_eq!(texts(&runtime).len(), 9);
+    assert_eq!(texts(&runtime)[0], "果");
+    let all = runtime.all_candidates();
+    assert_eq!(all.candidates.len(), 16);
+    let calls = calls.lock().unwrap();
+    let (_, candidates) = calls
+        .iter()
+        .find(|(_, rows)| rows.iter().any(|text| text == "东西"))
+        .unwrap();
+    assert_eq!(candidates.len(), 24);
+    assert!(candidates.iter().any(|text| text == "果"));
+    assert!(!candidates.iter().any(|text| text == "梨"));
 }
