@@ -368,7 +368,7 @@ fn structural_corruption_with_valid_checksums_is_rejected() {
     let good = pinyin_image();
     std::fs::write(&path, &good).unwrap();
     assert!(MmapPinyinStore::open(&path).is_ok());
-    // 每个节的长度和偏移、哨兵、引用都必须被校验，而不只依赖 CRC。
+    // 节表在打开时拒绝；内部结构由完整校验拒绝，即使摘要已重新计算。
     for at in (64..64 + 14 * 16).step_by(8) {
         let mut bytes = good.clone();
         bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -383,7 +383,12 @@ fn structural_corruption_with_valid_checksums_is_rejected() {
         bytes[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         seal(&mut bytes);
         std::fs::write(&path, bytes).unwrap();
-        assert!(MmapPinyinStore::open(&path).is_err(), "section {section}");
+        assert!(
+            MmapPinyinStore::open(&path)
+                .and_then(|store| store.verify_integrity())
+                .is_err(),
+            "section {section}"
+        );
     }
 }
 #[test]
@@ -512,4 +517,225 @@ fn empty_values_and_displays_allowed_by_v1_keep_sqlite_semantics() {
     let exact = |db: &EnglishDictionary| db.query_exact("hello").map(|r| (r.word, r.weight));
     assert_eq!(exact(&mapped), exact(&sqlite));
     assert_eq!(exact(&mapped), Some(("".into(), 100)));
+}
+
+#[test]
+fn opening_defers_payload_checks_until_explicit_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("payload.mmap");
+    let mut bytes = pinyin_image();
+    let at = u64::from_le_bytes(bytes[144..152].try_into().unwrap()) as usize;
+    bytes[at] = 0xff;
+    std::fs::write(&path, bytes).unwrap();
+    let store = MmapPinyinStore::open(&path).expect("打开不应遍历值池或校验摘要");
+    assert!(store.range("tbl_1_n", "ni", "nj").is_empty());
+    assert!(store.verify_integrity().is_err());
+}
+
+fn section(bytes: &[u8], n: usize) -> std::ops::Range<usize> {
+    let at = 64 + n * 16;
+    let start = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+    start..start + len
+}
+
+#[test]
+fn headers_sentinels_buckets_and_metadata_fail_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("boundary.mmap");
+    let good = pinyin_image();
+    let mut offsets = vec![0, 4, 8, 16, 56];
+    for (s, deltas) in [
+        (0, vec![0, 4]),
+        (1, vec![0, 13 * 8 + 4]),
+        (3, vec![0, 4, 24, 28]),
+        (6, vec![4, 8, 12]),
+        (9, vec![0, 4, 16, 20]),
+        (11, vec![4, 8, 12]),
+        (13, vec![4, 8]),
+    ] {
+        offsets.extend(deltas.into_iter().map(|d| section(&good, s).start + d));
+    }
+    for at in offsets {
+        let mut bytes = good.clone();
+        for byte in &mut bytes[at..at + 4] {
+            *byte ^= 0xff;
+        }
+        seal(&mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(MmapPinyinStore::open(&path).is_err(), "offset {at}");
+    }
+    let english = english_image();
+    for at in [
+        section(&english, 0).start,
+        section(&english, 0).start + 4,
+        section(&english, 0).end - 8,
+        section(&english, 0).end - 4,
+    ] {
+        let mut bytes = english.clone();
+        for byte in &mut bytes[at..at + 4] {
+            *byte ^= 0xff;
+        }
+        seal(&mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(MmapEnglishStore::open(&path).is_err());
+    }
+}
+
+fn exercise_pinyin(store: &MmapPinyinStore) {
+    for (table, lo, hi, jp) in [
+        ("tbl_1_n", "ni", "nj", "n"),
+        ("tbl_2_n", "ni'hao", "nj", "nh"),
+    ] {
+        store.range(table, lo, hi);
+        store.jianpin(table, jp);
+    }
+    store.readings('你');
+    store.continuations("你", "ni");
+    store.continuations("你", "");
+}
+
+#[test]
+fn interior_record_corruption_never_panics_in_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interior.mmap");
+    let good = pinyin_image();
+    for s in 2..14 {
+        let range = section(&good, s);
+        for at in range.step_by(4) {
+            for value in [0u32, 1, u32::MAX] {
+                let mut bytes = good.clone();
+                let end = (at + 4).min(section(&good, s).end);
+                bytes[at..end].copy_from_slice(&value.to_le_bytes()[..end - at]);
+                std::fs::write(&path, bytes).unwrap();
+                if let Ok(store) = MmapPinyinStore::open(&path) {
+                    exercise_pinyin(&store);
+                }
+            }
+        }
+    }
+    let good = english_image();
+    let bucket = section(&good, 0).start + (usize::from(b'h') * 256 + usize::from(b'e')) * 8;
+    let mut offsets = vec![bucket, bucket + 4, bucket + 255 * 8 + 4];
+    for s in 1..4 {
+        offsets.extend(section(&good, s).step_by(4));
+    }
+    for at in offsets {
+        for value in [0u32, 1, u32::MAX] {
+            let mut bytes = good.clone();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let store = MmapEnglishStore::open(&path).unwrap();
+            for prefix in ["h", "he", "hello"] {
+                store.prefix(prefix);
+            }
+        }
+    }
+}
+
+#[test]
+fn integrity_checks_crc_sha_padding_and_resealed_interior_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("integrity.mmap");
+    let good = pinyin_image();
+    std::fs::write(&path, &good).unwrap();
+    MmapPinyinStore::open(&path)
+        .unwrap()
+        .verify_integrity()
+        .unwrap();
+    for at in [20, 24, section(&good, 3).end, section(&good, 4).start] {
+        let mut bytes = good.clone();
+        bytes[at] ^= 0xff;
+        if at >= 64 {
+            seal(&mut bytes);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let store = MmapPinyinStore::open(&path).unwrap();
+        assert!(store.verify_integrity().is_err(), "offset {at}");
+        exercise_pinyin(&store);
+    }
+    let good = english_image();
+    std::fs::write(&path, &good).unwrap();
+    MmapEnglishStore::open(&path)
+        .unwrap()
+        .verify_integrity()
+        .unwrap();
+    for at in [20, 24, section(&good, 3).start, section(&good, 1).start] {
+        let mut bytes = good.clone();
+        bytes[at] ^= 0xff;
+        if at >= 64 {
+            seal(&mut bytes);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let store = MmapEnglishStore::open(&path).unwrap();
+        assert!(store.verify_integrity().is_err(), "offset {at}");
+        store.prefix("he");
+    }
+}
+
+#[test]
+fn metadata_rejects_invalid_utf8_and_truncated_strings_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.mmap");
+    let good = pinyin_image();
+    let mut sections: Vec<_> = (0..14).map(|n| good[section(&good, n)].to_vec()).collect();
+    for (header, text) in [
+        (vec![1, 1, 0], vec![0xff]),
+        (vec![1, 128, 0], vec![b'a']),
+        (vec![0, 1, 1, 1, 1], vec![0xff, b'a']),
+        (vec![0, 1, 1, 1, 1], vec![b'a', 0xff]),
+        (vec![0, 1, 1, 128, 1], vec![b'a', b'b']),
+    ] {
+        let mut metadata = Vec::new();
+        words(&mut metadata, &header);
+        metadata.extend(text);
+        sections[0] = metadata;
+        std::fs::write(&path, image(f::PINYIN_MAGIC, &sections)).unwrap();
+        assert!(MmapPinyinStore::open(&path).is_err());
+    }
+}
+
+#[test]
+fn locally_invalid_keys_and_reverse_targets_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid-row.mmap");
+    let mut bytes = pinyin_image();
+    let at = section(&bytes, 7).start;
+    bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+    bytes[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    assert!(MmapPinyinStore::open(&path)
+        .unwrap()
+        .readings('你')
+        .is_empty());
+
+    let mut bytes = pinyin_image();
+    let at = section(&bytes, 2).start;
+    bytes[at] = b'!';
+    std::fs::write(&path, bytes).unwrap();
+    assert!(MmapPinyinStore::open(&path)
+        .unwrap()
+        .jianpin("tbl_1_n", "n")
+        .is_empty());
+}
+
+#[test]
+fn unsorted_keys_never_return_rows_below_the_requested_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = rows_fixture(
+        dir.path(),
+        &[("na", "甲", 3), ("nb", "乙", 2), ("nc", "丙", 1)],
+    )
+    .with_extension("mmap");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = section(&bytes, 2).end - 2;
+    bytes[at..at + 2].copy_from_slice(b"aa");
+    std::fs::write(&path, bytes).unwrap();
+    let store = MmapPinyinStore::open(&path).unwrap();
+    let keys: Vec<_> = store
+        .range("tbl_1_n", "na", "nz")
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(keys, ["na", "nb"]);
 }

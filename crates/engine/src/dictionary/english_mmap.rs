@@ -1,5 +1,5 @@
 //! MSEN v1 的两字节桶和借用字符串池。
-use super::pinyin_mmap::{check, Image};
+use super::pinyin_mmap::{bounded_range, check, invalid, Image};
 use crate::{error::Result, format::mmap as f};
 use std::path::Path;
 pub(crate) struct MmapEnglishStore {
@@ -13,6 +13,19 @@ impl MmapEnglishStore {
         let m = &store.image;
         check(m.s(0).len() == 65536 * 8 && m.s(3).len().is_multiple_of(16))?;
         let count = m.s(3).len() / 16;
+        check(
+            m.w(0, 0) == 0
+                && m.w(0, 4) <= count
+                && m.w(0, 65535 * 8) <= count
+                && m.w(0, 65535 * 8 + 4) == count,
+        )?;
+        Ok(store)
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_integrity(&self) -> Result<()> {
+        self.image.verify_integrity()?;
+        let m = &self.image;
+        let count = m.s(3).len() / 16;
         let mut end = 0;
         let mut previous = "";
         let mut rank = None;
@@ -21,7 +34,7 @@ impl MmapEnglishStore {
             check(a == end && z >= a && z <= count)?;
             end = z;
             for i in a..z {
-                let (word, display, weight) = store.record(i)?;
+                let (word, display, weight) = self.record(i)?;
                 check(
                     word != previous
                         || rank.is_none_or(|(w, d)| weight < w || (weight == w && display >= d)),
@@ -40,20 +53,26 @@ impl MmapEnglishStore {
             }
         }
         check(end == count)?;
-        Ok(store)
+        Ok(())
     }
     fn record(&self, i: usize) -> Result<(&str, &str, u64)> {
         let m = &self.image;
-        let w = m.w(3, i * 16);
-        let d = m.w(3, i * 16 + 4);
+        let at = i.checked_mul(16).ok_or_else(invalid)?;
+        let bytes = m
+            .s(3)
+            .get(at..at.checked_add(16).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        let w = m.w(3, at);
+        let d = m.w(3, at + 4);
         let word = m.string(1, w >> 8, w & 127)?;
         check(w & 128 == 0)?;
         let display = m.string(if d & 128 != 0 { 1 } else { 2 }, d >> 8, d & 127)?;
-        let weight = u64::from_le_bytes(
-            m.s(3)[i * 16 + 8..i * 16 + 16]
-                .try_into()
-                .expect("已校验记录"),
-        );
+        let weight = u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| invalid())?);
+        check(
+            !word.is_empty()
+                && word.bytes().all(|b| b.is_ascii_lowercase())
+                && weight <= i64::MAX as u64,
+        )?;
         Ok((word, display, weight))
     }
     pub(super) fn prefix(&self, prefix: &str) -> Vec<(String, String, i64)> {
@@ -68,7 +87,10 @@ impl MmapEnglishStore {
             let b = b + usize::from(prefix.as_bytes()[1]);
             (m.w(0, b * 8), m.w(0, b * 8 + 4))
         };
-        (a..z)
+        let Some(range) = bounded_range(a, z, m.s(3).len() / 16) else {
+            return Vec::new();
+        };
+        range
             .filter_map(|i| {
                 let (w, d, n) = self.record(i).ok()?;
                 w.starts_with(prefix)
