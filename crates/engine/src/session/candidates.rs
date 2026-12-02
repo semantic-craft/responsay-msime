@@ -10,6 +10,7 @@ use crate::ime::queries::{
     keep_expressive_rows_off_the_lead, MixedJapaneseRow, MODE_ENGLISH_LIMIT,
 };
 use crate::ime::MixedJapaneseConversion;
+use crate::lattice::decode::colloquial_continuation_bonus;
 use crate::local::date_time::{inline_date_time_keyword, insert_inline_date_time, LocalDateTime};
 use crate::local::jianpin::jianpin_ranking_context;
 use crate::offensive_placement::{
@@ -44,6 +45,59 @@ fn plain_position_context(context: &str) -> String {
     let mut plain = String::with_capacity(context.len());
     plain.extend(context.chars().filter(|character| *character != '\''));
     plain
+}
+
+fn rerank_in_composition_continuation(prefix_word: &str, rows: &mut [WordItem]) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    if prefix_word.is_empty()
+        || first.corrected_from.is_empty()
+        || !first.source.is_dictionary()
+        || first.canonical_pinyin != first.pinyin
+    {
+        return;
+    }
+    let corrected_from = first.corrected_from.clone();
+    let first_syllables = first.pinyin.split('\'').count();
+    let bucket_end = rows
+        .iter()
+        .take_while(|item| item.source.is_dictionary() && item.corrected_from == corrected_from)
+        .count();
+    if bucket_end < 2 {
+        return;
+    }
+    let is_exact_full = |item: &WordItem| {
+        item.canonical_pinyin == item.pinyin && item.pinyin.split('\'').count() == first_syllables
+    };
+    let bucket = &mut rows[..bucket_end];
+    let exact_count = bucket.iter().filter(|item| is_exact_full(item)).count();
+    if exact_count < 2
+        || !bucket.iter().any(|item| {
+            is_exact_full(item) && colloquial_continuation_bonus(prefix_word, &item.word) > 0.0
+        })
+    {
+        return;
+    }
+    let mut exact = Vec::with_capacity(exact_count);
+    let mut rest = Vec::with_capacity(bucket_end - exact_count);
+    for item in bucket.iter().cloned() {
+        if is_exact_full(&item) {
+            exact.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    exact.sort_by(|left, right| {
+        let score = |item: &WordItem| {
+            (item.weight.max(1) as f64).ln()
+                + colloquial_continuation_bonus(prefix_word, &item.word)
+        };
+        score(right).total_cmp(&score(left))
+    });
+    for (slot, item) in bucket.iter_mut().zip(exact.into_iter().chain(rest)) {
+        *slot = item;
+    }
 }
 
 pub(super) fn clone_candidate_rows(source: &[WordItem], destination: &mut Vec<WordItem>) {
@@ -127,6 +181,12 @@ impl InputSession {
             clone_candidate_rows(&self.prefix_candidates, &mut decoded);
         } else {
             clone_candidate_rows(self.engine.candidates(), &mut decoded);
+            if self.local_mode == LocalInputMode::None
+                && !self.dedicated_english
+                && !self.phrase_progress.word.is_empty()
+            {
+                rerank_in_composition_continuation(&self.phrase_progress.word, &mut decoded);
+            }
             // 快捷短语的独立开关同时约束普通候选入口，联系人在最终混排后单独加入。五笔 14 键的组码不是用户打出的字母，不拿它去对快捷短语的码。光标后编辑不混入快捷短语：选中短语会结束整段组字。
             if self.quick_phrase_candidates
                 && !self.caret_edit.active

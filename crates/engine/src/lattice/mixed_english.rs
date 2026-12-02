@@ -582,7 +582,12 @@ fn decode_mixed_graph(
                         .map_or(0.0, |table| f64::from(table.bigram(prev_word, &edge.word)))
                         .max(0.0);
                     score += options.bigram_weight * static_bonus;
-                    score += colloquial_transition_bonus(prev_word, &edge.word, static_bonus);
+                    score += colloquial_transition_bonus(
+                        prev_word,
+                        &edge.word,
+                        static_bonus,
+                        options.allow_request_action_prior,
+                    );
                 } else {
                     score += bilingual_collocation_bonus(
                         prev_word,

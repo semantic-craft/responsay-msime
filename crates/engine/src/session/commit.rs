@@ -503,10 +503,6 @@ impl InputSession {
             }
         }
         self.chain.last_pick = pick;
-        // The rest of the input was re-queried before the chain moved on; order it against the word just committed.
-        if transition.continues_composition && self.chain.previous.is_some() {
-            self.update_mixed_candidates();
-        }
         let progress = Self::update_creating_word_progress(
             &self.phrase_progress.pinyin,
             &self.phrase_progress.word,
@@ -516,6 +512,10 @@ impl InputSession {
         if transition.continues_composition {
             self.phrase_progress = progress;
             self.discard_abandoned_phrase_progress();
+            // The rest of the input was re-queried before the chain and prefix progress moved on; order it against the word just committed.
+            if self.chain.previous.is_some() || !self.phrase_progress.word.is_empty() {
+                self.update_mixed_candidates();
+            }
             return committed(text, diagnostic);
         }
         // 反查是查编码用的，不造词：它的词条不该因为一次查询进到用户词库。

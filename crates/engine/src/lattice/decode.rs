@@ -84,6 +84,8 @@ pub struct LatticeOptions<'a> {
     pub include_collocation_best: bool,
     /// 拼整句时不用的粗俗词表（`lattice::offensive`）：默认是编进引擎的表，产品路径用词库 `sentence_excluded` 表读出来的那张（[`SentenceNgramTables::set_offensive_words`]）。
     pub offensive: OffensiveWords,
+    /// Spoken request-action collocation prior; enabled only on already-corrected/typo-assisted cuts, never on clean complete-pinyin decoding.
+    pub allow_request_action_prior: bool,
 }
 
 /// 多字词每音节奖励，并扣一份作为每词插入代价。九宫格跨切分比较再扣音节奖励，保留已经计入的每词代价，见 `nine_key::comparable_weight`。
@@ -172,6 +174,7 @@ impl Default for LatticeOptions<'_> {
             collocation_weight: 0.0,
             include_collocation_best: false,
             offensive: OffensiveWords::default(),
+            allow_request_action_prior: false,
         }
     }
 }
@@ -376,11 +379,12 @@ pub(super) fn function_word_bonus(word: &str, span: &[String]) -> f64 {
     }
 }
 
-/// 书面百科二元表缺省的口语时间搭配（如「早上 + 九点 + 开会」）与「指代/动量 + 个 + 双字名物」（如「发个 + 位置」「这个 + 项目」），仅在静态二元未给出正加分时补齐口语转移强度。
-pub(super) fn colloquial_transition_bonus(
+/// 书面百科二元表缺省的口语搭配（时间、指代/动量 + 个 + 双字名物；纠错路径上的请求助词 + 日常动宾动作），仅在静态二元未给出正加分时补齐口语转移强度。
+pub(crate) fn colloquial_transition_bonus(
     previous: &str,
     next: &str,
     effective_static: f64,
+    allow_request_action_prior: bool,
 ) -> f64 {
     if effective_static > 0.0 {
         return 0.0;
@@ -394,7 +398,302 @@ pub(super) fn colloquial_transition_bonus(
     if is_ge_determiner_or_verb(previous) && is_concrete_multi_char_noun(next) {
         return 2.5;
     }
+    if allow_request_action_prior && is_request_helper(previous) && is_spoken_request_action(next) {
+        return 7.5;
+    }
     0.0
+}
+
+pub(crate) fn colloquial_continuation_bonus(prefix: &str, next: &str) -> f64 {
+    const REQUEST_HELPERS: &[&str] = &[
+        "请帮我",
+        "别忘了",
+        "帮我们",
+        "帮我",
+        "帮他",
+        "帮她",
+        "帮忙",
+        "替我",
+        "给我",
+        "麻烦",
+        "顺便",
+        "顺手",
+        "记得",
+    ];
+    if REQUEST_HELPERS
+        .iter()
+        .any(|helper| prefix.ends_with(helper))
+        && is_spoken_request_action(next)
+    {
+        return 7.5;
+    }
+    0.0
+}
+
+fn is_request_helper(word: &str) -> bool {
+    matches!(
+        word,
+        "帮我"
+            | "帮他"
+            | "帮她"
+            | "帮我们"
+            | "帮忙"
+            | "替我"
+            | "给我"
+            | "请帮我"
+            | "麻烦"
+            | "顺便"
+            | "顺手"
+            | "记得"
+            | "别忘了"
+    )
+}
+
+fn is_spoken_request_action(word: &str) -> bool {
+    matches!(
+        word,
+        "看看"
+            | "查查"
+            | "找找"
+            | "想想"
+            | "试试"
+            | "问问"
+            | "听听"
+            | "读读"
+            | "写写"
+            | "算算"
+            | "改改"
+            | "调调"
+            | "看下"
+            | "查下"
+            | "找下"
+            | "问下"
+            | "改下"
+            | "发下"
+            | "传下"
+            | "测下"
+            | "试下"
+            | "记下"
+            | "一下"
+            | "看一眼"
+            | "查一下"
+            | "找一下"
+            | "问一下"
+            | "改一下"
+            | "算一下"
+            | "写一下"
+            | "读一下"
+            | "记一下"
+            | "存一下"
+            | "转一下"
+            | "试一下"
+            | "测一下"
+            | "看一看"
+            | "查一查"
+            | "找一找"
+            | "问一问"
+            | "改一改"
+            | "算一算"
+            | "打开"
+            | "关闭"
+            | "关掉"
+            | "关上"
+            | "拉开"
+            | "拉上"
+            | "锁上"
+            | "插上"
+            | "拔掉"
+            | "关窗"
+            | "开窗"
+            | "关门"
+            | "开门"
+            | "锁门"
+            | "关灯"
+            | "开灯"
+            | "关机"
+            | "开机"
+            | "关水"
+            | "开水"
+            | "关火"
+            | "开火"
+            | "关气"
+            | "关麦"
+            | "开麦"
+            | "关窗帘"
+            | "开窗帘"
+            | "拉窗帘"
+            | "关空调"
+            | "开空调"
+            | "关电视"
+            | "开电视"
+            | "关暖气"
+            | "开暖气"
+            | "关风扇"
+            | "开风扇"
+            | "关闹钟"
+            | "开闹钟"
+            | "定闹钟"
+            | "关煤气"
+            | "关燃气"
+            | "充电"
+            | "断电"
+            | "拔电"
+            | "插电"
+            | "拿来"
+            | "递给"
+            | "拿快递"
+            | "取快递"
+            | "寄快递"
+            | "收快递"
+            | "点外卖"
+            | "订外卖"
+            | "拿外卖"
+            | "取外卖"
+            | "买菜"
+            | "买饭"
+            | "买水"
+            | "买药"
+            | "带饭"
+            | "热饭"
+            | "做饭"
+            | "倒水"
+            | "烧水"
+            | "泡茶"
+            | "沏茶"
+            | "点菜"
+            | "点餐"
+            | "订餐"
+            | "打包"
+            | "买单"
+            | "付款"
+            | "结账"
+            | "转钱"
+            | "转账"
+            | "汇款"
+            | "充值"
+            | "取钱"
+            | "存钱"
+            | "换钱"
+            | "办卡"
+            | "补卡"
+            | "刷卡"
+            | "扫码"
+            | "打卡"
+            | "签字"
+            | "签名"
+            | "盖章"
+            | "签收"
+            | "订票"
+            | "买票"
+            | "退票"
+            | "抢票"
+            | "改签"
+            | "订房"
+            | "退房"
+            | "叫车"
+            | "打车"
+            | "约车"
+            | "停车"
+            | "挪车"
+            | "洗车"
+            | "加油"
+            | "占座"
+            | "挂号"
+            | "取号"
+            | "领券"
+            | "洗碗"
+            | "洗衣"
+            | "洗衣服"
+            | "晒衣服"
+            | "收衣服"
+            | "晾衣服"
+            | "叠被子"
+            | "铺床"
+            | "扫地"
+            | "拖地"
+            | "擦地"
+            | "擦桌"
+            | "擦窗"
+            | "倒垃圾"
+            | "扔垃圾"
+            | "浇花"
+            | "喂猫"
+            | "喂狗"
+            | "遛狗"
+            | "修车"
+            | "修锁"
+            | "配钥匙"
+            | "带伞"
+            | "拿伞"
+            | "发送"
+            | "转发"
+            | "发消息"
+            | "回消息"
+            | "发信息"
+            | "发微信"
+            | "发邮件"
+            | "回邮件"
+            | "发文件"
+            | "传文件"
+            | "发照片"
+            | "发图片"
+            | "发定位"
+            | "发地址"
+            | "发链接"
+            | "发验证码"
+            | "打电话"
+            | "回电话"
+            | "接电话"
+            | "拍照"
+            | "拍张照"
+            | "截屏"
+            | "截图"
+            | "录屏"
+            | "录音"
+            | "录像"
+            | "下载"
+            | "上传"
+            | "安装"
+            | "卸载"
+            | "保存"
+            | "导出"
+            | "打印"
+            | "复印"
+            | "扫描"
+            | "翻译"
+            | "总结"
+            | "整理"
+            | "清理"
+            | "收拾"
+            | "打扫"
+            | "检查"
+            | "核对"
+            | "确认"
+            | "修改"
+            | "调整"
+            | "预约"
+            | "取消"
+            | "预订"
+            | "联系"
+            | "通知"
+            | "转告"
+            | "提醒"
+            | "留意"
+            | "盯着"
+            | "看着"
+            | "拿着"
+            | "带着"
+            | "收着"
+            | "留着"
+            | "处理"
+            | "解决"
+            | "安排"
+            | "准备"
+            | "报销"
+            | "审批"
+            | "登记"
+            | "备注"
+    )
 }
 
 fn is_day_period(word: &str) -> bool {
@@ -803,6 +1102,7 @@ struct BeamScoring {
     personal: Option<usize>,
     personal_version: u64,
     collocation: bool,
+    allow_request_action_prior: bool,
 }
 
 impl BeamScoring {
@@ -829,6 +1129,7 @@ impl BeamScoring {
                 .map(|personal| std::ptr::from_ref(personal) as usize),
             personal_version,
             collocation: options.collocation_scorer.is_some(),
+            allow_request_action_prior: options.allow_request_action_prior,
         }
     }
 }
@@ -1505,7 +1806,12 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
                     // Only a pair the table favours moves the path. A pair it calls less likely than chance counts the same as one it never kept: the table drops rare pairs, so an absent pair is usually rarer still, and penalising the observed one made a common word lose to a rarer one with no pair at all. 句首→一大 is -1.0 and 句首→益达 is absent, which put 益达拖 ahead of 一大拖 for yidatuo (#7583).
                     score += options.bigram_weight * effective_static;
                 }
-                score += colloquial_transition_bonus(previous, &edge.word, effective_static);
+                score += colloquial_transition_bonus(
+                    previous,
+                    &edge.word,
+                    effective_static,
+                    options.allow_request_action_prior,
+                );
                 if let (Some(personal), Some(context)) = (personal, context.as_ref()) {
                     if context.confidence > 0.0 {
                         score += personal_transition(

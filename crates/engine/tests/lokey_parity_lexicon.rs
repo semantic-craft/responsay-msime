@@ -237,6 +237,98 @@ fn real_lexicon_four_pillars_parity() {
 }
 
 #[test]
+fn real_lexicon_multi_omission_blind_recall_and_clean_guards() {
+    let Some(lexicon) = lexicon_dir() else {
+        return;
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut session = build_session(&lexicon, temp.path());
+
+    // Multi-omission anchor: bangwouanchang commits 帮我关窗 consuming all 14 keys.
+    for byte in b"bangwouanchang" {
+        session.character(*byte, false);
+    }
+    let commit = session.command(Command::CommitCandidate);
+    assert_eq!(commit.commit.as_deref(), Some("帮我关窗"));
+    assert!(session.snapshot().preedit.is_empty());
+
+    // Single-omission anchor: intact top-1 AND prefix-pick continuation (帮我 -> uanchuang -> 关窗).
+    for byte in b"bangwouanchuang" {
+        session.character(*byte, false);
+    }
+    let intact = session.snapshot();
+    assert_eq!(
+        intact.candidates.first().map(|c| c.word.as_ref()),
+        Some("帮我关窗")
+    );
+    let prefix_idx = intact
+        .candidates
+        .iter()
+        .position(|c| c.word == "帮我")
+        .expect("帮我 prefix candidate present");
+    let first_part = session.select(prefix_idx);
+    assert_eq!(first_part.commit.as_deref(), Some("帮我"));
+    assert_eq!(session.snapshot().editing_text, "uanchuang");
+    assert_eq!(
+        session
+            .snapshot()
+            .candidates
+            .first()
+            .map(|c| c.word.as_ref()),
+        Some("关窗")
+    );
+    let second_part = session.command(Command::CommitCandidate);
+    assert_eq!(second_part.commit.as_deref(), Some("关窗"));
+    assert!(session.snapshot().preedit.is_empty());
+
+    // General blind-typing multi-omission / transposition / dropped-initial holdouts.
+    for (input, expected) in [
+        ("tadeuandan", "他的观点"),
+        ("zhegeuandan", "这个观点"),
+        ("kaigazheongju", "开发者工具"),
+        ("mingtanshagnwu", "明天上午"),
+        ("meiyowenit", "没有问题"),
+        ("womnedouxihan", "我们都喜欢"),
+        ("jintanxaiwu", "今天下午"),
+        ("woyaomaiuanjian", "我要买软件"),
+        ("qingbangwouanchang", "请帮我关窗"),
+        ("bangwouanmen", "帮我关门"),
+        ("bangwouandeng", "帮我关灯"),
+    ] {
+        let words = top_candidates(&mut session, input, 5);
+        assert_eq!(
+            words.first().map(String::as_str),
+            Some(expected),
+            "{input} 首选不符，实际前五: {words:?}"
+        );
+    }
+
+    // Clean-input dominance guards: zero over-correction.
+    for (input, expected) in [
+        ("bangwoguanchuang", "帮我关窗"),
+        ("guanchang", "官场"),
+        ("bangwoguanchang", "帮我官场"),
+        ("bangwoyuanchuang", "帮我原创"),
+        ("shiji", "实际"),
+        ("senlin", "森林"),
+        ("wogangdaodixia", "我刚到地下"),
+        ("jideshouxin", "记得手心"),
+        ("bangwogaizhang", "帮我盖章"),
+        ("bangwojiaoshui", "帮我浇水"),
+        ("bangwogaihao", "帮我改好"),
+        ("jidehuanji", "记得换季"),
+        ("bangwofaqi", "帮我发起"),
+    ] {
+        let words = top_candidates(&mut session, input, 5);
+        assert_eq!(
+            words.first().map(String::as_str),
+            Some(expected),
+            "干净输入 {input} 回归，实际前五: {words:?}"
+        );
+    }
+}
+
+#[test]
 fn hermetic_four_pillars_integration() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dict_dir = temp.path().join("dict");
