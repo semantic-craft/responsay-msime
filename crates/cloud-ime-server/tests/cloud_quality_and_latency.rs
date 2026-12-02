@@ -32,13 +32,26 @@ impl Server {
             db.execute_batch(
                 "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);
                 INSERT INTO tbl_1_n VALUES('ni','n','你',100);
+                INSERT INTO tbl_1_n VALUES('ni','n','拟',80);
                 CREATE TABLE tbl_1_h(key TEXT,jp TEXT,value TEXT,weight INTEGER);
                 INSERT INTO tbl_1_h VALUES('hao','h','好',100);
+                INSERT INTO tbl_1_h VALUES('hao','h','号',80);
                 CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);
-                INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',1000);",
+                INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',1000);
+                CREATE TABLE tbl_2_j(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+                INSERT INTO tbl_2_j VALUES('jin''tian','jt','今天',1000);
+                CREATE TABLE tbl_2_r(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+                INSERT INTO tbl_2_r VALUES('ri''qi','rq','日期',1000);",
             )
             .unwrap();
             msime_engine::ensure_english_schema(&path.join("msime-english.db")).unwrap();
+            rusqlite::Connection::open(path.join("msime-english.db"))
+                .unwrap()
+                .execute(
+                    "INSERT INTO english_words(word,display,weight) VALUES('mac','Mac',80000000)",
+                    [],
+                )
+                .unwrap();
             path
         });
         let trending = work.path().join("trending.tsv");
@@ -225,6 +238,7 @@ fn contract_auth_cache_reload_and_concurrency() {
         );
     }
     for (field, value) in [
+        ("pinyin", json!("   ")),
         ("context", json!("坏\n上下文")),
         ("scheme", json!("wubi")),
         ("segments", json!(["ni\n"])),
@@ -303,6 +317,17 @@ fn contract_auth_cache_reload_and_concurrency() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(server.health()["trending_terms_count"], 1);
+    let mut single = query("nihao");
+    single["limit"] = json!(1);
+    for _ in 0..2 {
+        let response = server.post(single.clone());
+        assert_eq!(response["candidates"][0]["text"], "拟好云端", "{response}");
+    }
+    assert_eq!(
+        server.post(query("nihao"))["candidates"][0]["text"],
+        "拟好云端"
+    );
+
     // 非法文件保留旧代次；移除词条也必须让已缓存的热词消失。
     std::fs::write(&server.trending, "bad TSV").unwrap();
     std::thread::sleep(Duration::from_millis(650));
@@ -329,6 +354,28 @@ fn contract_auth_cache_reload_and_concurrency() {
         }
     });
     assert_eq!(server.health()["status"], "ok");
+}
+
+#[test]
+fn exact_dictionary_and_trending_candidates_keep_the_lead() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::start(None, 120);
+    let mut single = query("nihao");
+    single["limit"] = json!(1);
+    assert_eq!(server.post(single.clone())["candidates"][0]["text"], "你好");
+    let mut english = query("mac");
+    english["limit"] = json!(1);
+    assert_eq!(server.post(english)["candidates"][0]["text"], "Mac");
+    std::fs::write(&server.trending, "ni'hao\t拟好云端\t9000000\n").unwrap();
+    let start = Instant::now();
+    while server.health()["trending_terms_count"] != 1 {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..2 {
+        let response = server.post(single.clone());
+        assert_eq!(response["candidates"][0]["text"], "拟好云端", "{response}");
+    }
 }
 
 #[test]
@@ -399,13 +446,13 @@ fn non_utf8_bearer_configuration_fails_closed() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::ffi::OsStringExt;
     let fixture = Server::start(None, 120);
+    assert_rejected_token(&fixture, std::ffi::OsString::from_vec(vec![0xff]));
+}
+fn assert_rejected_token(fixture: &Server, token: impl AsRef<std::ffi::OsStr>) {
     let child = Command::new(env!("CARGO_BIN_EXE_cloud-ime-server"))
         .args(["--listen", "127.0.0.1:0"])
         .env("MSIME_LEXICON_DIR", fixture._work.path().join("lexicon"))
-        .env(
-            "CLOUD_IME_BEARER_TOKEN",
-            std::ffi::OsString::from_vec(vec![0xff]),
-        )
+        .env("CLOUD_IME_BEARER_TOKEN", token)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -426,6 +473,51 @@ fn non_utf8_bearer_configuration_fails_closed() {
             "非法令牌应拒绝启动，不得关闭鉴权"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+#[test]
+fn blank_or_spaced_bearer_configuration_fails_closed() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Server::start(None, 120);
+    for token in ["", "   ", " leading", "trailing ", "in ternal", "\t"] {
+        assert_rejected_token(&fixture, token);
+    }
+}
+#[test]
+fn cloud_queries_exclude_local_modes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::start(None, 120);
+    for pinyin in ["jintian", "riqi", "sj"] {
+        let response = server.post(query(pinyin));
+        for row in response["candidates"].as_array().unwrap() {
+            assert!(
+                !row["pinyin"].as_str().unwrap().starts_with("menu:"),
+                "{response}"
+            );
+            assert!(!row["text"].as_str().unwrap().contains('📅'), "{response}");
+            assert!(
+                !row["text"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .any(|c| c.is_ascii_digit()),
+                "不缓存时钟日期：{response}"
+            );
+        }
+    }
+}
+#[cfg(unix)]
+#[test]
+fn sighup_immediately_after_listen_keeps_server_alive() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..10 {
+        let server = Server::start(None, 120);
+        assert!(Command::new("kill")
+            .args(["-HUP", &server.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(server.health()["status"], "ok");
     }
 }
 

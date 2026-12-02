@@ -33,6 +33,7 @@ pub fn printable(value: &str, maximum: usize) -> bool {
 impl Query {
     pub fn validate(mut self) -> Result<Self, InvalidRequest> {
         if !printable(&self.pinyin, 128)
+            || self.pinyin.trim().is_empty()
             || !printable(&self.raw, 128)
             || self.segments.len() > 128
             || self.segments.iter().any(|s| !printable(s, 128))
@@ -43,15 +44,13 @@ impl Query {
             return Err(InvalidRequest);
         }
         self.limit = self.limit.clamp(1, 16);
-        self.context = self
+        let start = self
             .context
-            .chars()
+            .char_indices()
             .rev()
-            .take(64)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+            .nth(63)
+            .map_or(0, |(i, _)| i);
+        self.context.drain(..start);
         Ok(self)
     }
 }
@@ -63,13 +62,9 @@ pub struct Candidate {
 }
 impl Candidate {
     pub fn valid(&self) -> bool {
-        !self.text.is_empty()
-            && !self.pinyin.is_empty()
-            && !self
-                .text
-                .chars()
-                .chain(self.pinyin.chars())
-                .any(char::is_control)
+        [&self.text, &self.pinyin]
+            .iter()
+            .all(|s| !s.is_empty() && !s.chars().any(char::is_control))
     }
 }
 #[derive(Serialize)]

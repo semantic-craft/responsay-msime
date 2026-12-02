@@ -118,20 +118,27 @@ async fn candidates(
                 }
                 let mut rows = Vec::new();
                 let mut output_bytes = 0;
-                // 先覆盖不同分词结构，避免有限名额全被同结构的同音字变体占满。
+                // 词典、热词与英文候选保留原位；仅在连续整句区块内提升不同分词结构。
                 let mut shapes = HashSet::new();
+                let (mut group, mut previous) = (0, false);
                 let mut ranked: Vec<_> = candidates
                     .into_iter()
                     .map(|row| {
+                        let sentence = row.sentence_association || !row.sentence_words.is_empty();
+                        if sentence != previous {
+                            group += 1;
+                            shapes.clear();
+                        }
+                        previous = sentence;
                         let shape: Vec<_> = row
                             .sentence_words
                             .iter()
                             .map(|s| s.chars().count())
                             .collect();
-                        (!shape.is_empty() && shapes.insert(shape), row)
+                        ((group, sentence && !shapes.insert(shape)), row)
                     })
                     .collect();
-                ranked.sort_by_key(|(diverse, _)| !*diverse);
+                ranked.sort_by_key(|(rank, _)| *rank);
                 for (_, row) in ranked {
                     let candidate = Candidate {
                         text: row.word.to_string(),
@@ -238,29 +245,18 @@ async fn watch_trending(
     app: Arc<App>,
     path: PathBuf,
     mut previous: Option<(std::time::SystemTime, u64)>,
+    #[cfg(unix)] mut hup: tokio::signal::unix::Signal,
 ) {
-    #[cfg(unix)]
-    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(signal) => signal,
-        Err(_) => {
-            eprintln!("SIGHUP unavailable");
-            return;
-        }
-    };
     loop {
+        #[cfg(unix)]
+        let signaled = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => false,
+            _ = hup.recv() => true,
+        };
+        #[cfg(not(unix))]
         let signaled = {
-            #[cfg(unix)]
-            {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => false,
-                    _ = hup.recv() => true,
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                false
-            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            false
         };
         let app = app.clone();
         let path = path.clone();
@@ -279,6 +275,8 @@ async fn watch_trending(
 }
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(unix)]
+    let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut listen = "127.0.0.1:8787".to_owned();
     let mut overlay = None;
     let mut args = std::env::args().skip(1);
@@ -303,7 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .transpose()?;
     if token
         .as_ref()
-        .is_some_and(|s| !protocol::printable(s, 4096))
+        .is_some_and(|s| !protocol::printable(s, 4096) || s.contains(' '))
     {
         return Err("invalid bearer configuration".into());
     }
@@ -324,6 +322,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cache: lexicon.join("cloud-unused-cache"),
         };
         let mut options = SessionOptions::new(paths);
+        options.local_modes = msime_engine::LocalModeOptions {
+            unicode: false,
+            date_time: false,
+            date_time_inline: false,
+            date_time_menu: false,
+            quick_phrase: false,
+            emoji: false,
+            kaomoji: false,
+            super_jianpin: false,
+            super_jianpin_slash: false,
+            temporary_english: false,
+            temporary_japanese: false,
+            expression: false,
+            command: false,
+            mention: false,
+            chaizi: false,
+            symbol: false,
+            shift_letter_entry: false,
+        };
         options.learning = false;
         options.personal_context = false;
         options.english.mixed_candidates = true;
@@ -361,7 +378,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
         result?;
-        tokio::spawn(watch_trending(app.clone(), path, stamp));
+        tokio::spawn(watch_trending(
+            app.clone(),
+            path,
+            stamp,
+            #[cfg(unix)]
+            hup,
+        ));
     }
     let router = Router::new()
         .route("/healthz", get(health))
