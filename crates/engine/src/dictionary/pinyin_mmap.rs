@@ -21,7 +21,8 @@ pub(super) fn check(ok: bool) -> Result<()> {
 pub(super) fn word(s: &[u8], at: usize) -> usize {
     at.checked_add(4)
         .and_then(|end| s.get(at..end))
-        .map(|b| u32::from_le_bytes(b.try_into().expect("四字节")) as usize)
+        .and_then(|b| b.try_into().ok())
+        .map(|b| u32::from_le_bytes(b) as usize)
         .unwrap_or(usize::MAX)
 }
 pub(super) fn text(s: &[u8], at: usize, len: usize) -> Result<&str> {
@@ -31,6 +32,10 @@ pub(super) fn text(s: &[u8], at: usize, len: usize) -> Result<&str> {
     )
     .map_err(|_| invalid())
 }
+pub(super) fn bounded_range(start: usize, end: usize, limit: usize) -> Option<Range<usize>> {
+    end.checked_sub(start)?;
+    (end <= limit).then_some(start..end)
+}
 pub(super) struct Image {
     map: Mmap,
     sections: Vec<Range<usize>>,
@@ -38,7 +43,7 @@ pub(super) struct Image {
 impl Image {
     pub(super) fn open(path: &Path, magic: &[u8; 4], count: usize) -> Result<Self> {
         let file = crate::paths::open_file_no_follow(path)?;
-        // SAFETY: 资源是发布后不原地修改的只读文件；所有节及引用在交付查询前校验。
+        // SAFETY: 资源是发布后不原地修改的只读文件；打开时校验节边界，查询时校验内部引用。
         #[allow(unsafe_code)]
         let map = unsafe { Mmap::map(&file)? };
         check(
@@ -47,9 +52,32 @@ impl Image {
                 && word(&map, 4) == f::VERSION as usize
                 && word(&map, 16) == count,
         )?;
-        let u64_at = |at| u64::from_le_bytes(map[at..at + 8].try_into().expect("头部已校验"));
-        check(usize::try_from(u64_at(8)).ok() == Some(map.len()) && map[56..64] == [0; 8])?;
-        let payload = &map[f::HEADER_SIZE..];
+        let u64_at = |at: usize| -> Result<u64> {
+            let bytes = map
+                .get(at..at.checked_add(8).ok_or_else(invalid)?)
+                .ok_or_else(invalid)?;
+            Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))
+        };
+        check(usize::try_from(u64_at(8)?).ok() == Some(map.len()) && map[56..64] == [0; 8])?;
+        let mut end = f::HEADER_SIZE
+            .checked_add(count.checked_mul(f::SECTION_SIZE).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        check(end <= map.len() && map.len().is_multiple_of(f::ALIGNMENT))?;
+        let mut sections = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = f::HEADER_SIZE + i * f::SECTION_SIZE;
+            let start = usize::try_from(u64_at(at)?).map_err(|_| invalid())?;
+            let len = usize::try_from(u64_at(at + 8)?).map_err(|_| invalid())?;
+            check(start >= end && start.is_multiple_of(f::ALIGNMENT))?;
+            end = start.checked_add(len).ok_or_else(invalid)?;
+            check(end <= map.len())?;
+            sections.push(start..end);
+        }
+        Ok(Self { map, sections })
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_integrity(&self) -> Result<()> {
+        let payload = &self.map[f::HEADER_SIZE..];
         let table: [u32; 256] = std::array::from_fn(|i| {
             (0..8).fold(i as u32, |c, _| {
                 (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1))
@@ -58,27 +86,15 @@ impl Image {
         let crc = !payload.iter().fold(!0u32, |c, b| {
             (c >> 8) ^ table[((c ^ u32::from(*b)) & 255) as usize]
         });
-        check(crc as usize == word(&map, 20) && Sha256::digest(payload)[..] == map[24..56])?;
-        let mut end = f::HEADER_SIZE
-            .checked_add(count.checked_mul(f::SECTION_SIZE).ok_or_else(invalid)?)
-            .ok_or_else(invalid)?;
-        check(end <= map.len() && map.len().is_multiple_of(f::ALIGNMENT))?;
-        let mut sections = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = f::HEADER_SIZE + i * f::SECTION_SIZE;
-            let start = usize::try_from(u64_at(at)).map_err(|_| invalid())?;
-            let len = usize::try_from(u64_at(at + 8)).map_err(|_| invalid())?;
-            check(start >= end && start.is_multiple_of(f::ALIGNMENT))?;
-            check(
-                map.get(end..start)
-                    .is_some_and(|s| s.iter().all(|b| *b == 0)),
-            )?;
-            end = start.checked_add(len).ok_or_else(invalid)?;
-            check(end <= map.len())?;
-            sections.push(start..end);
+        check(
+            crc as usize == word(&self.map, 20) && Sha256::digest(payload)[..] == self.map[24..56],
+        )?;
+        let mut end = f::HEADER_SIZE + self.sections.len() * f::SECTION_SIZE;
+        for section in &self.sections {
+            check(self.map[end..section.start].iter().all(|b| *b == 0))?;
+            end = section.end;
         }
-        check(map[end..].iter().all(|b| *b == 0))?;
-        Ok(Self { map, sections })
+        check(self.map[end..].iter().all(|b| *b == 0))
     }
     pub(super) fn s(&self, n: usize) -> &[u8] {
         &self.map[self.sections[n].clone()]
@@ -103,7 +119,8 @@ impl MmapPinyinStore {
             offensive: Default::default(),
             quick: Vec::new(),
         };
-        store.validate()?;
+        store.validate_layout()?;
+        store.load_metadata()?;
         Ok(store)
     }
     pub(crate) fn shared(path: &Path) -> Option<Arc<Self>> {
@@ -117,27 +134,55 @@ impl MmapPinyinStore {
         cache.insert(path.to_owned(), Arc::downgrade(&store));
         Some(store)
     }
-    fn key(&self, i: usize) -> &str {
+    fn key(&self, i: usize) -> Option<&str> {
         let m = &self.image;
-        m.string(2, m.w(3, i * 12), m.w(3, (i + 1) * 12) - m.w(3, i * 12))
-            .expect("已校验键")
-    }
-    fn value(&self, p: usize) -> &str {
-        let m = &self.image;
-        let v = m.w(4, p * 8);
-        m.string(5, v >> 8, (v & 255) >> 1).expect("已校验值")
-    }
-    fn key_index(&self, p: usize) -> usize {
-        self.lower(self.image.s(3).len() / 12 - 1, |i| {
-            self.image.w(3, (i + 1) * 12 + 4) <= p
-        })
-    }
-    fn row(&self, k: usize, p: usize) -> DictRow {
-        DictRow {
-            key: self.key(k).to_owned(),
-            value: self.value(p).to_owned(),
-            weight: self.image.w(4, p * 8 + 4) as i64,
+        if i >= m.s(3).len() / 12 - 1 {
+            return None;
         }
+        let start = m.w(3, i * 12);
+        let len = m.w(3, (i + 1) * 12).checked_sub(start)?;
+        let key = m.string(2, start, len).ok()?;
+        (!key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'\''))
+            .then_some(key)
+    }
+    fn value(&self, p: usize) -> Option<&str> {
+        let m = &self.image;
+        if p >= m.s(4).len() / 8 {
+            return None;
+        }
+        let v = m.w(4, p * 8);
+        m.string(5, v >> 8, (v & 255) >> 1).ok()
+    }
+    fn key_index(&self, p: usize) -> Option<usize> {
+        if p >= self.image.s(4).len() / 8 {
+            return None;
+        }
+        let k = self.lower(self.image.s(3).len() / 12 - 1, |i| {
+            self.image.w(3, (i + 1) * 12 + 4) <= p
+        });
+        let range = self.references(3, k, 12, self.image.s(4).len() / 8)?;
+        range.contains(&p).then_some(k)
+    }
+    fn references(&self, s: usize, i: usize, width: usize, limit: usize) -> Option<Range<usize>> {
+        let at = i.checked_mul(width)?.checked_add(4)?;
+        bounded_range(
+            self.image.w(s, at),
+            self.image.w(s, at.checked_add(width)?),
+            limit,
+        )
+    }
+    fn row(&self, k: usize, p: usize) -> Option<DictRow> {
+        if !self
+            .references(3, k, 12, self.image.s(4).len() / 8)?
+            .contains(&p)
+        {
+            return None;
+        }
+        Some(DictRow {
+            key: self.key(k)?.to_owned(),
+            value: self.value(p)?.to_owned(),
+            weight: self.image.w(4, p * 8 + 4) as i64,
+        })
     }
     fn lower(&self, n: usize, mut before: impl FnMut(usize) -> bool) -> usize {
         let (mut l, mut r) = (0, n);
@@ -151,7 +196,63 @@ impl MmapPinyinStore {
         }
         l
     }
-    fn validate(&mut self) -> Result<()> {
+    fn validate_layout(&self) -> Result<()> {
+        let m = &self.image;
+        let widths = [0, 8, 0, 12, 8, 0, 8, 8, 0, 8, 4, 8, 4, 12];
+        for (s, width) in widths.into_iter().enumerate() {
+            check(
+                width == 0
+                    || (m.s(s).len().is_multiple_of(width)
+                        && (!matches!(s, 3 | 6 | 9 | 11) || m.s(s).len() >= width)),
+            )?;
+        }
+        check(m.s(1).len() == f::BUCKET_COUNT * 8)?;
+        let (keys, posts) = (m.s(3).len() / 12 - 1, m.s(4).len() / 8);
+        check(
+            m.w(3, 0) == 0
+                && m.w(3, 4) == 0
+                && m.w(3, keys * 12) == m.s(2).len()
+                && m.w(3, keys * 12 + 4) == posts,
+        )?;
+        let mut end = 0;
+        for b in 0..f::BUCKET_COUNT {
+            let (start, stop) = (m.w(1, b * 8), m.w(1, b * 8 + 4));
+            check(start == end && bounded_range(start, stop, keys).is_some())?;
+            end = stop;
+        }
+        check(end == keys)?;
+        for (s, refs, width) in [(6, 7, 8), (9, 10, 4), (11, 12, 4)] {
+            let count = m.s(s).len() / 8 - 1;
+            check(m.w(s, 4) == 0 && m.w(s, count * 8 + 4) == m.s(refs).len() / width)?;
+        }
+        check(m.w(6, m.s(6).len() - 8) == u32::MAX as usize)?;
+        check(m.w(9, 0) == 0 && m.w(9, m.s(9).len() - 8) == m.s(8).len())?;
+        check(m.w(11, m.s(11).len() - 8) == 0)?;
+        let prefixes = m.s(11).len() / 8 - 1;
+        let first = m.s(13);
+        if first.is_empty() {
+            check(prefixes == 0)?;
+        } else {
+            check(prefixes > 0 && m.w(13, 4) == 0 && m.w(13, first.len() - 4) == prefixes)?;
+            for at in [0, first.len() - 12] {
+                check(
+                    char::from_u32(m.w(13, at) as u32).is_some()
+                        && m.w(13, at) > 0
+                        && m.w(13, at + 4) < m.w(13, at + 8)
+                        && m.w(13, at + 8) <= prefixes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_integrity(&self) -> Result<()> {
+        self.image.verify_integrity()?;
+        self.validate_layout()?;
+        self.validate_structure()
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn validate_structure(&self) -> Result<()> {
         let m = &self.image;
         let widths = [0, 8, 0, 12, 8, 0, 8, 8, 0, 8, 4, 8, 4, 12];
         for (s, width) in widths.into_iter().enumerate() {
@@ -181,7 +282,7 @@ impl MmapPinyinStore {
             for k in start..stop {
                 let (a, z) = (m.w(3, k * 12), m.w(3, (k + 1) * 12));
                 check(z > a)?;
-                let key = m.string(2, a, z - a)?;
+                let key = m.string(2, a, z.checked_sub(a).ok_or_else(invalid)?)?;
                 check(
                     key > previous
                         && key.as_bytes()[0] == b'a' + (b % 26) as u8
@@ -224,8 +325,12 @@ impl MmapPinyinStore {
                 check(
                     k < keys
                         && p < posts
-                        && self.key_index(p) == k
-                        && self.value(p).chars().eq(char::from_u32(cp as u32)),
+                        && self.key_index(p) == Some(k)
+                        && self
+                            .value(p)
+                            .ok_or_else(invalid)?
+                            .chars()
+                            .eq(char::from_u32(cp as u32)),
                 )?;
             }
         }
@@ -254,17 +359,21 @@ impl MmapPinyinStore {
                 (1..=3).contains(&((v >> 4) & 15))
                     && prefix.chars().count() == ((v >> 4) & 15)
                     && prefix > previous
-                    && m.w(11, (i + 1) * 8 + 4) - m.w(11, i * 8 + 4) <= f::ASSOC_LIMIT,
+                    && m.w(11, (i + 1) * 8 + 4)
+                        .checked_sub(m.w(11, i * 8 + 4))
+                        .is_some_and(|n| n <= f::ASSOC_LIMIT),
             )?;
             previous = prefix;
             for r in m.w(11, i * 8 + 4)..m.w(11, (i + 1) * 8 + 4) {
                 let packed = m.w(12, r * 4);
                 let p = packed & 0xffffff;
                 check(p < posts)?;
-                let key = self.key(self.key_index(p));
+                let key = self
+                    .key(self.key_index(p).ok_or_else(invalid)?)
+                    .ok_or_else(invalid)?;
                 check(
-                    self.value(p).starts_with(prefix)
-                        && self.value(p).len() > prefix.len()
+                    self.value(p).ok_or_else(invalid)?.starts_with(prefix)
+                        && self.value(p).ok_or_else(invalid)?.len() > prefix.len()
                         && key.get(..packed >> 24).is_some(),
                 )?;
             }
@@ -293,6 +402,9 @@ impl MmapPinyinStore {
         }
         check(covered == m.s(11).len() / 8 - 1)?;
         check(m.w(11, m.s(11).len() - 8) == 0)?;
+        Ok(())
+    }
+    fn load_metadata(&mut self) -> Result<()> {
         let s = self.image.s(0);
         let mut at = 0usize;
         let take = |at: &mut usize| -> Result<usize> {
@@ -351,20 +463,34 @@ impl MmapPinyinStore {
         let b = (n - 1) * 26 + usize::from(c - b'a');
         let m = &self.image;
         let (a, z) = (m.w(1, b * 8), m.w(1, b * 8 + 4));
-        let start = a + self.lower(z - a, |i| self.key(a + i) < lo);
+        let Some(len) = z.checked_sub(a) else {
+            return Vec::new();
+        };
+        let start = a + self.lower(len, |i| self.key(a + i).is_none_or(|key| key < lo));
         let mut rows = Vec::new();
         for k in start..z {
             if crate::session::cancellation::cancelled() {
                 break;
             }
-            if self.key(k) >= hi {
+            let Some(key) = self.key(k) else {
+                continue;
+            };
+            if key >= hi {
                 break;
             }
-            for p in m.w(3, k * 12 + 4)..m.w(3, (k + 1) * 12 + 4) {
+            if key < lo {
+                continue;
+            }
+            let Some(posts) = self.references(3, k, 12, m.s(4).len() / 8) else {
+                continue;
+            };
+            for p in posts {
                 if crate::session::cancellation::cancelled() {
                     break;
                 }
-                rows.push(self.row(k, p));
+                if let Some(row) = self.row(k, p) {
+                    rows.push(row);
+                }
             }
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
@@ -382,23 +508,25 @@ impl MmapPinyinStore {
                 }
             })
             .unwrap_or(0);
-        if n == 0 {
+        if !(1..=8).contains(&n) {
             return Vec::new();
         }
         let mut target = vec![(n - 1) as u8];
         target.extend(code.bytes());
         let m = &self.image;
-        let key = |i| &m.s(8)[m.w(9, i * 8)..m.w(9, (i + 1) * 8)];
+        let key = |i| m.s(8).get(m.w(9, i * 8)..m.w(9, (i + 1) * 8));
         let count = m.s(9).len() / 8 - 1;
-        let i = self.lower(count, |i| key(i) < target.as_slice());
-        if i == count || key(i) != target {
+        let i = self.lower(count, |i| key(i).is_none_or(|key| key < target.as_slice()));
+        if i == count || key(i) != Some(target.as_slice()) {
             return Vec::new();
         }
-        (m.w(9, i * 8 + 4)..m.w(9, (i + 1) * 8 + 4))
-            .take_while(|_| !crate::session::cancellation::cancelled())
-            .map(|r| {
+        let Some(refs) = self.references(9, i, 8, m.s(10).len() / 4) else {
+            return Vec::new();
+        };
+        refs.take_while(|_| !crate::session::cancellation::cancelled())
+            .filter_map(|r| {
                 let p = m.w(10, r * 4);
-                self.row(self.key_index(p), p)
+                self.row(self.key_index(p)?, p)
             })
             .collect()
     }
@@ -409,8 +537,11 @@ impl MmapPinyinStore {
         if i == count || m.w(6, i * 8) != c as usize {
             return Vec::new();
         }
-        (m.w(6, i * 8 + 4)..m.w(6, (i + 1) * 8 + 4))
-            .map(|r| self.row(m.w(7, r * 8), m.w(7, r * 8 + 4)))
+        let Some(refs) = self.references(6, i, 8, m.s(7).len() / 8) else {
+            return Vec::new();
+        };
+        refs.filter_map(|r| self.row(m.w(7, r * 8), m.w(7, r * 8 + 4)))
+            .filter(|row| row.value.chars().eq(Some(c)))
             .collect()
     }
     pub(super) fn continuations(&self, prefix: &str, pinyin: &str) -> Vec<(DictRow, usize)> {
@@ -418,22 +549,33 @@ impl MmapPinyinStore {
         let count = m.s(11).len() / 8 - 1;
         let key = |i| {
             let v = m.w(11, i * 8);
-            m.string(5, v >> 8, v & 15).expect("已校验前缀")
+            m.string(5, v >> 8, v & 15).ok()
         };
-        let i = self.lower(count, |i| key(i) < prefix);
-        if i == count || key(i) != prefix {
+        let i = self.lower(count, |i| key(i).is_none_or(|key| key < prefix));
+        if i == count || key(i) != Some(prefix) {
             return Vec::new();
         }
-        (m.w(11, i * 8 + 4)..m.w(11, (i + 1) * 8 + 4))
-            .filter_map(|r| {
-                let v = m.w(12, r * 4);
-                let p = v & 0xffffff;
-                let row = self.row(self.key_index(p), p);
-                if !pinyin.is_empty() && !row.key.starts_with(&format!("{pinyin}'")) {
-                    return None;
-                }
-                Some((row, v >> 24))
-            })
-            .collect()
+        let Some(refs) = self
+            .references(11, i, 8, m.s(12).len() / 4)
+            .filter(|r| r.len() <= f::ASSOC_LIMIT)
+        else {
+            return Vec::new();
+        };
+        refs.filter_map(|r| {
+            let v = m.w(12, r * 4);
+            let p = v & 0xffffff;
+            let row = self.row(self.key_index(p)?, p)?;
+            if row.key.get(..v >> 24).is_none()
+                || !row.value.starts_with(prefix)
+                || row.value.len() <= prefix.len()
+            {
+                return None;
+            }
+            if !pinyin.is_empty() && !row.key.starts_with(&format!("{pinyin}'")) {
+                return None;
+            }
+            Some((row, v >> 24))
+        })
+        .collect()
     }
 }
