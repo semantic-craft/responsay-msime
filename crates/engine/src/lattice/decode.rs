@@ -912,6 +912,9 @@ pub(super) fn build_graph(
         .sum();
     let mut span_cache: HashMap<&[String], CachedSpan> = HashMap::with_capacity(span_capacity);
     for start in 0..n {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         // 同一列的跨度长度各异，重复键必在更早的列；追加图边不改变区间索引。
         let (earlier, remaining) = graph.split_at_mut(start);
         let edges = &mut remaining[0];
@@ -994,6 +997,9 @@ pub(super) fn build_graph_borrowed<'rows>(
         .sum();
     let mut span_cache: HashMap<&[String], CachedSpan> = HashMap::with_capacity(span_capacity);
     for start in 0..n {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         let (earlier, remaining) = graph.split_at_mut(start);
         let edges = &mut remaining[0];
         for end in start + 1..=n.min(start + max_len) {
@@ -1647,6 +1653,9 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
         .map(|pos| (pos, true))
         .chain((resumed_at..n).map(|pos| (pos, false)));
     for (pos, crossing_only) in passes {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         if !crossing_only {
             if columns[pos].streamed {
                 cxx_sort::finish_partial(&mut columns[pos].hyps, options.beam, &mut scores_higher);
@@ -1686,6 +1695,9 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
         let outgoing_len = literal.len() + extra_edges.len();
         let outgoing = literal.iter().chain(extra_edges.iter());
         for (index, hyp) in current.iter().enumerate() {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             // Column 0 has no predecessor, so the start token carries what the corpus knows about how sentences open; every later column uses the word the hypothesis arrived on.
             let previous = hyp.edge.map_or(SENTENCE_START, |edge| edge.word.as_str());
             let bonuses = bigram_table.map(|table| {
@@ -1757,6 +1769,9 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
                 .as_ref()
                 .map(|(scorer, tail)| (*scorer, tail.as_str()));
             for (at, edge) in outgoing.clone().enumerate() {
+                if crate::session::cancellation::cancelled() {
+                    break;
+                }
                 let mut score = hyp.score + edge.log_prob;
                 if let Some((scorer, tail)) = collocation {
                     // 句尾词把 is_rear 置真：`.gram` 的「词+$」rear 项据此参与打分。

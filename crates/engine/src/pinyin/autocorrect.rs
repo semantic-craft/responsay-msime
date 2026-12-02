@@ -600,12 +600,14 @@ impl Search {
         start: usize,
         raw_length: usize,
         syllable: &'static str,
-        corrected: bool,
-        edge_weight: i32,
+        (corrected, edge_weight): (bool, i32),
         edge_prior_rank: u32,
     ) {
         let end = start + raw_length;
         for parent_index in 0..self.best[start].len() {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             let parent = self.best[start][parent_index];
             let edge_count = parent.edge_count + usize::from(corrected);
             if edge_count > MAX_AUTOCORRECT_EDGES {
@@ -708,6 +710,9 @@ pub fn autocorrect_cut_kbest(
     });
     // Every edge consumes at least one letter, so one left-to-right sweep finalises each position before relaxing its out-edges.
     for start in 0..length {
+        if crate::session::cancellation::cancelled() {
+            return Vec::new();
+        }
         search.finalize(start);
         if search.best[start].is_empty() {
             continue;
@@ -716,7 +721,7 @@ pub fn autocorrect_cut_kbest(
             let piece = &bytes[start..start + raw_length];
             // 合法音节片段不作为纠错键处理。
             if let Some(syllable) = intact_piece(piece) {
-                search.extend(length, start, raw_length, syllable, false, 0, 0);
+                search.extend(length, start, raw_length, syllable, (false, 0), 0);
                 continue;
             }
             // 两字母错键落在输入末尾时，若前缀已能拼出合法头或换位头（`hauz` 的 `hau` -> `hua`），优先交给「纠错头 + 简拼尾」（`hua'z`）；若前缀无此读法（`meiyouwenit`），保留末尾换位纠错（`mei'you'wen'ti`）。
@@ -741,8 +746,7 @@ pub fn autocorrect_cut_kbest(
                     start,
                     raw_length,
                     syllable,
-                    true,
-                    correction_weight_bytes(piece, syllable, enabled_bits),
+                    (true, correction_weight_bytes(piece, syllable, enabled_bits)),
                     u32::from(prior_ranks[usize::from(target.syllable_index)]),
                 );
             }
@@ -843,6 +847,9 @@ pub fn autocorrect_cut_kbest_with_touch(
         sequence: 0,
     });
     for start in 0..length {
+        if crate::session::cancellation::cancelled() {
+            return Vec::new();
+        }
         search.finalize(start);
         if search.best[start].is_empty() {
             continue;
@@ -850,7 +857,7 @@ pub fn autocorrect_cut_kbest_with_touch(
         for raw_length in (1..=(length - start).min(MAX_SYLLABLE_LENGTH)).rev() {
             let piece = &bytes[start..start + raw_length];
             if let Some(syllable) = intact_piece(piece) {
-                search.extend(length, start, raw_length, syllable, false, 0, 0);
+                search.extend(length, start, raw_length, syllable, (false, 0), 0);
                 continue;
             }
             if raw_length == 2
@@ -888,8 +895,7 @@ pub fn autocorrect_cut_kbest_with_touch(
                         start,
                         raw_length,
                         syllable,
-                        true,
-                        weight,
+                        (true, weight),
                         u32::from(prior_ranks[usize::from(target.syllable_index)]),
                     );
                 }
@@ -923,8 +929,7 @@ pub fn autocorrect_cut_kbest_with_touch(
                                     start,
                                     raw_length,
                                     syllable,
-                                    true,
-                                    touch_cut_weight(penalty),
+                                    (true, touch_cut_weight(penalty)),
                                     syllable_prior_rank(syllable),
                                 );
                             }
@@ -1119,7 +1124,7 @@ mod tests {
             sequence: 0,
         });
 
-        search.extend(1, 0, 1, "shi", true, TRANSPOSITION_WEIGHT, 0);
+        search.extend(1, 0, 1, "shi", (true, TRANSPOSITION_WEIGHT), 0);
 
         assert_eq!(search.best[1].len(), 1);
         assert_eq!(search.best[1].capacity(), 3);

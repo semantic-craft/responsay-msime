@@ -1,11 +1,15 @@
 //! SQLite access to the working dictionaries: the pinyin tables of `msime-pinyin.db` (quanpin.md §9), `msime-english.db` with its glosses and the custom translations sidecar (schemes-lang.md §4, data-formats.md §5, §10, §11), and the reading lookup `hanzi_to_pinyin` the import path uses. Every statement goes through `prepare_cached`; weights are `i64`.
 
 pub mod english;
+pub(crate) mod english_mmap;
 #[cfg(test)]
 mod fixtures;
 pub mod hanzi;
+#[cfg(test)]
+pub(crate) mod mmap_tests;
 pub mod overlay;
 pub mod pinyin;
+pub(crate) mod pinyin_mmap;
 
 use rusqlite::types::ValueRef;
 use rusqlite::Row;

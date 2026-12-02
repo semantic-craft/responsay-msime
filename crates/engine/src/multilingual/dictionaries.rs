@@ -61,11 +61,12 @@ impl DictionaryComposer {
             chinese: (active && languages.contains(&Language::Chinese))
                 .then(|| QuanpinEngine::new_with_options(paths, read_only, overlay.clone())),
             english: (active && languages.contains(&Language::English)).then(|| {
-                EnglishDictionary::open_with_overlay(
+                EnglishDictionary::open_with_options(
                     &paths.dictionary(assets::ENGLISH_DICTIONARY),
                     None,
                     None,
                     overlay,
+                    read_only,
                 )
             }),
             japanese: (active && languages.contains(&Language::Japanese))

@@ -276,3 +276,22 @@ impl Prediction {
         self.seeds.push((seed_word, seed_pinyin));
     }
 }
+
+#[cfg(test)]
+mod mmap_tests {
+    use super::*;
+    #[test]
+    fn prediction_reuses_the_active_pinyin_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::dictionary::mmap_tests::fixture(dir.path());
+        let overlay = SharedUserOverlay::default();
+        let active = PinyinDatabase::open_with_options(&path, true, overlay.clone());
+        let mut prediction = Prediction::new(true, path, true, overlay);
+        prediction.show("你", "ni", "你", "", None);
+        assert_eq!(prediction.rows[0].word, "好");
+        assert!(std::sync::Arc::ptr_eq(
+            active.mmap.as_ref().unwrap(),
+            prediction.database.as_ref().unwrap().mmap.as_ref().unwrap()
+        ));
+    }
+}

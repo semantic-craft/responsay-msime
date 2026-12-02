@@ -57,8 +57,11 @@ fn column_text_ref<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> rusqlite::Re
     })
 }
 
+type PrefixRow = (String, String, i64);
+
 pub struct EnglishDictionary {
     connection: Option<Connection>,
+    mmap: Option<super::english_mmap::MmapEnglishStore>,
     correction_cache: RefCell<correction::CorrectionCache>,
     translations: CustomTranslations,
     gloss_cache: Option<PathBuf>,
@@ -85,6 +88,15 @@ impl EnglishDictionary {
         gloss_cache: Option<&Path>,
         overlay: SharedUserOverlay,
     ) -> Self {
+        Self::open_with_options(database, translations, gloss_cache, overlay, false)
+    }
+    pub(crate) fn open_with_options(
+        database: &Path,
+        translations: Option<&Path>,
+        gloss_cache: Option<&Path>,
+        overlay: SharedUserOverlay,
+        read_only: bool,
+    ) -> Self {
         // The reference spelled "no path" as an empty string, and `RuntimePaths` still yields empty paths for missing roots, so an empty path means the default here too.
         let translations = translations.filter(|path| !path.as_os_str().is_empty());
         let gloss_cache = gloss_cache
@@ -106,8 +118,18 @@ impl EnglishDictionary {
             load_custom_translations(&sidecar)
         };
         let overlay_generation = overlay.generation();
+        let mmap = read_only
+            .then(|| {
+                super::english_mmap::MmapEnglishStore::open(&database.with_extension("mmap")).ok()
+            })
+            .flatten();
         Self {
-            connection: open_prefix_connection(database),
+            connection: if mmap.is_some() {
+                None
+            } else {
+                open_prefix_connection(database)
+            },
+            mmap,
             correction_cache: RefCell::default(),
             translations,
             gloss_cache,
@@ -117,6 +139,61 @@ impl EnglishDictionary {
         }
     }
 
+    fn merged_rows(&self, prefix: &str, limit: usize) -> Option<Vec<PrefixRow>> {
+        if self.mmap.is_none() && !self.overlay.has_english() {
+            return None;
+        }
+        let guard = self.overlay.read();
+        let english = &guard.english;
+        let order = |a: &PrefixRow, b: &PrefixRow| {
+            (a.0 != prefix)
+                .cmp(&(b.0 != prefix))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        };
+        let mut rows = if let Some(mmap) = &self.mmap {
+            mmap.prefix(prefix)
+        } else {
+            let mut base = Vec::new();
+            if let Some(connection) = &self.connection {
+                if let Ok(mut statement) = connection.prepare_cached(&prefix_sql(sql_limit(
+                    limit.saturating_add(english.deleted.len()),
+                ))) {
+                    if let Ok(mut rows) =
+                        statement.query([prefix, prefix_upper_bound(prefix).as_str()])
+                    {
+                        while let Ok(Some(row)) = rows.next() {
+                            if matches!(row.get_ref(0), Ok(ValueRef::Null))
+                                || matches!(row.get_ref(1), Ok(ValueRef::Null))
+                            {
+                                continue;
+                            }
+                            if let (Ok(w), Ok(d), Ok(n)) =
+                                (column_text(row, 0), column_text(row, 1), column_i64(row, 2))
+                            {
+                                base.push((w, d, n));
+                            }
+                        }
+                    }
+                }
+            }
+            base
+        };
+        rows.sort_by(order);
+        rows.truncate(limit.saturating_add(english.deleted.len()));
+        rows.retain(|(w, d, _)| !english.is_deleted(w, d) && !english.has_upsert(w, d));
+        rows.extend(
+            english
+                .upserts
+                .iter()
+                .filter(|r| r.word.starts_with(prefix))
+                .map(|r| (r.word.clone(), r.display.clone(), r.weight)),
+        );
+        rows.sort_by(order);
+        Some(rows)
+    }
     pub(super) fn sync_overlay_cache(&self) {
         let current = self.overlay.generation();
         if current != self.overlay_generation.get() {
@@ -130,7 +207,7 @@ impl EnglishDictionary {
     }
 
     pub fn ready(&self) -> bool {
-        self.connection.is_some() || self.overlay.has_english()
+        self.mmap.is_some() || self.connection.is_some() || self.overlay.has_english()
     }
 
     /// Exact word first, then weight, then shorter, then word and display (english_dictionary.cpp:39-81). Rows are `WordItem(pinyin = word, word = display, weight, EnglishDictionary)`. Empty unless the prefix is non-empty `a..=z`.
@@ -146,27 +223,11 @@ impl EnglishDictionary {
         if !is_lower_ascii_word(word) {
             return None;
         }
-        if self.overlay.has_english() {
-            return self
-                .best_exact_row_filtered(word, |display| !display.is_empty())
-                .map(|(display, weight)| {
-                    WordItem::new(
-                        word,
-                        display,
-                        weight,
-                        CandidateSource::EnglishDictionary,
-                        "",
-                    )
-                });
-        }
-        self.connection
-            .as_ref()?
-            .prepare_cached("SELECT display,weight FROM english_words WHERE word=?1 AND display IS NOT NULL ORDER BY weight DESC,display LIMIT 1")
-            .ok()?
-            .query_row([word], |row| {
-                Ok(WordItem::new(word, column_text(row, 0)?, column_i64(row, 1)?, CandidateSource::EnglishDictionary, ""))
-            })
-            .ok()
+        let source = CandidateSource::EnglishDictionary;
+        self.best_exact_row_filtered(word, |display| {
+            !self.overlay.has_english() || !display.is_empty()
+        })
+        .map(|(display, weight)| WordItem::new(word, display, weight, source, ""))
     }
 
     pub(super) fn best_exact_row_filtered(
@@ -174,148 +235,74 @@ impl EnglishDictionary {
         word: &str,
         accept_display: impl Fn(&str) -> bool,
     ) -> Option<(String, i64)> {
-        if self.overlay.has_english() {
-            let guard = self.overlay.read();
-            let english = &guard.english;
-            let mut best: Option<(String, i64)> = None;
-            let mut consider = |display: String, weight: i64| {
-                if !accept_display(&display) {
-                    return;
-                }
-                let replace = match &best {
-                    None => true,
-                    Some((cur_disp, cur_w)) => {
-                        weight > *cur_w || (weight == *cur_w && display < *cur_disp)
-                    }
-                };
-                if replace {
-                    best = Some((display, weight));
-                }
-            };
-            for row in &english.upserts {
-                if row.word == word {
-                    consider(row.display.clone(), row.weight);
-                }
-            }
-            if let Some(connection) = &self.connection {
-                if let Ok(mut stmt) = connection.prepare_cached(
-                    "SELECT display,weight FROM english_words WHERE word=?1 AND display IS NOT NULL ORDER BY weight DESC,display",
-                ) {
-                    if let Ok(mut rows) = stmt.query([word]) {
-                        while let Ok(Some(row)) = rows.next() {
-                            let (Ok(display), Ok(weight)) = (column_text(row, 0), column_i64(row, 1)) else {
-                                break;
-                            };
-                            if english.is_deleted(word, &display)
-                                || english.has_upsert(word, &display)
-                            {
-                                continue;
-                            }
-                            if accept_display(&display) {
-                                consider(display, weight);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            return best;
+        if let Some(rows) = self
+            .mmap
+            .as_ref()
+            .and_then(|_| self.merged_rows(word, usize::MAX))
+        {
+            return rows
+                .into_iter()
+                .find(|(w, d, _)| w == word && accept_display(d))
+                .map(|(_, d, n)| (d, n));
         }
-        let connection = self.connection.as_ref()?;
-        let mut stmt = connection
-            .prepare_cached(
-                "SELECT display,weight FROM english_words WHERE word=?1 AND display IS NOT NULL ORDER BY weight DESC,display",
-            )
-            .ok()?;
-        let mut rows = stmt.query([word]).ok()?;
-        while let Some(row) = rows.next().ok()? {
-            let display = column_text(row, 0).ok()?;
-            let weight = column_i64(row, 1).ok()?;
-            if accept_display(&display) {
-                return Some((display, weight));
+
+        let guard = self.overlay.read();
+        let english = &guard.english;
+        let mut best = english
+            .upserts
+            .iter()
+            .filter(|r| r.word == word && accept_display(&r.display))
+            .map(|r| (r.display.clone(), r.weight))
+            .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let base = (|| {
+            let mut stmt=self.connection.as_ref()?.prepare_cached("SELECT display,weight FROM english_words WHERE word=?1 AND display IS NOT NULL ORDER BY weight DESC,display").ok()?;
+            let mut rows = stmt.query([word]).ok()?;
+            while let Some(row) = rows.next().ok()? {
+                let display = column_text(row, 0).ok()?;
+                let weight = column_i64(row, 1).ok()?;
+                if !english.is_deleted(word, &display)
+                    && !english.has_upsert(word, &display)
+                    && accept_display(&display)
+                {
+                    return Some((display, weight));
+                }
+            }
+            None
+        })();
+        if let Some(base) = base {
+            if best
+                .as_ref()
+                .is_none_or(|best| base.1 > best.1 || (base.1 == best.1 && base.0 < best.0))
+            {
+                best = Some(base);
             }
         }
-        None
+        best
     }
 
     /// 向已有候选缓冲写入结果；热查询复用候选行和其中的字符串容量。
     pub fn query_prefix_into(&self, prefix: &str, limit: usize, candidates: &mut Vec<WordItem>) {
+        if !is_lower_ascii_word(prefix) || limit == 0 {
+            candidates.clear();
+            return;
+        }
+        let source = CandidateSource::EnglishDictionary;
+        if let Some(rows) = self.merged_rows(prefix, limit) {
+            candidates.clear();
+            candidates.extend(
+                rows.into_iter()
+                    .take(limit)
+                    .map(|(w, d, n)| WordItem::new(w, d, n, source, "")),
+            );
+            return;
+        }
+
         self.sync_overlay_cache();
-        if (self.connection.is_none() && !self.overlay.has_english())
-            || !is_lower_ascii_word(prefix)
-            || limit == 0
-        {
-            candidates.clear();
-            return;
-        }
-        let upper_bound = prefix_upper_bound(prefix);
-        if self.overlay.has_english() {
-            let guard = self.overlay.read();
-            let english = &guard.english;
-            let mut merged: Vec<(String, String, i64)> = english
-                .upserts
-                .iter()
-                .filter(|row| {
-                    is_lower_ascii_word(&row.word)
-                        && row.word.as_str() >= prefix
-                        && row.word.as_str() < upper_bound.as_str()
-                })
-                .map(|row| (row.word.clone(), row.display.clone(), row.weight))
-                .collect();
-            if let Some(connection) = &self.connection {
-                let fetch_limit = limit.saturating_add(english.deleted.len());
-                if let Ok(mut statement) =
-                    connection.prepare_cached(&prefix_sql(sql_limit(fetch_limit)))
-                {
-                    if let Ok(mut rows) = statement.query([prefix, upper_bound.as_str()]) {
-                        while let Ok(Some(row)) = rows.next() {
-                            let is_null = |index| matches!(row.get_ref(index), Ok(ValueRef::Null));
-                            if is_null(0) || is_null(1) {
-                                continue;
-                            }
-                            let (Ok(word), Ok(display), Ok(weight)) = (
-                                column_text_ref(row, 0),
-                                column_text_ref(row, 1),
-                                column_i64(row, 2),
-                            ) else {
-                                break;
-                            };
-                            if english.is_deleted(&word, &display)
-                                || english.has_upsert(&word, &display)
-                            {
-                                continue;
-                            }
-                            merged.push((word.into_owned(), display.into_owned(), weight));
-                        }
-                    }
-                }
-            }
-            merged.sort_by(|left, right| {
-                (left.0 != prefix)
-                    .cmp(&(right.0 != prefix))
-                    .then_with(|| right.2.cmp(&left.2))
-                    .then_with(|| left.0.len().cmp(&right.0.len()))
-                    .then_with(|| left.0.cmp(&right.0))
-                    .then_with(|| left.1.cmp(&right.1))
-            });
-            merged.truncate(limit);
-            candidates.clear();
-            candidates.reserve(merged.len());
-            for (word, display, weight) in merged {
-                candidates.push(WordItem::new(
-                    word,
-                    display,
-                    weight,
-                    CandidateSource::EnglishDictionary,
-                    "",
-                ));
-            }
-            return;
-        }
         let Some(connection) = &self.connection else {
             candidates.clear();
             return;
         };
+        let upper_bound = prefix_upper_bound(prefix);
         let Ok(mut statement) = connection.prepare_cached(&prefix_sql(sql_limit(limit))) else {
             candidates.clear();
             return;
