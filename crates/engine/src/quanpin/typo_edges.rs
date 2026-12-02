@@ -592,58 +592,81 @@ fn plan_edit_keys_skipping(
     let mut added = 0;
     let mut seen = SpanKeyDedupIndex::new();
     let mut key_buf = [0u8; MAX_TYPO_SPAN_SYLLABLES * (MAX_SYLLABLE_LENGTH + 1)];
-    for (start, end, _, edit) in &readings {
-        let (start, end) = (*start, *end);
-        let edit_syllables = edit.syllables();
-        let corrected = edit_syllables.len();
-        let penalty = edit.kind.cost();
-        for left in 0..=start.min(MAX_TYPO_SPAN_SYLLABLES.saturating_sub(corrected)) {
-            let room = MAX_TYPO_SPAN_SYLLABLES.saturating_sub(corrected + left);
-            for right in 0..=(n - end).min(room) {
-                if left + corrected + right < MIN_TYPO_SPAN_SYLLABLES {
-                    continue;
-                }
-                let (key_start, key_end) = (start - left, end + right);
-                if let Some(key_str) = format_edit_span_key(
-                    &mut key_buf,
-                    &segments[start - left..start],
-                    edit_syllables,
-                    &segments[end..end + right],
-                ) {
-                    if seen.contains(planned, key_start, key_end, key_str) {
+    let tail_start = n.saturating_sub(MAX_EDIT_WINDOW_SYLLABLES);
+    for tail_pass in [true, false] {
+        let pass_limit = if tail_pass {
+            EDIT_KEY_BUDGET / 4
+        } else {
+            EDIT_KEY_BUDGET
+        };
+        if tail_pass && n <= MAX_EDIT_WINDOW_SYLLABLES {
+            continue;
+        }
+        'readings: for index in 0..readings.len() {
+            let index = if tail_pass {
+                readings.len() - 1 - index
+            } else {
+                index
+            };
+            let (start, end, _, edit) = &readings[index];
+            if tail_pass && *start < tail_start {
+                continue;
+            }
+            let (start, end) = (*start, *end);
+            let edit_syllables = edit.syllables();
+            let corrected = edit_syllables.len();
+            let penalty = edit.kind.cost();
+            for left in 0..=start.min(MAX_TYPO_SPAN_SYLLABLES.saturating_sub(corrected)) {
+                let room = MAX_TYPO_SPAN_SYLLABLES.saturating_sub(corrected + left);
+                for right in 0..=(n - end).min(room) {
+                    if left + corrected + right < MIN_TYPO_SPAN_SYLLABLES {
                         continue;
                     }
-                    let index = planned.len();
-                    planned.push(PlannedKey {
-                        start: key_start,
-                        end: key_end,
-                        key: key_str.to_owned(),
-                        penalty,
-                    });
-                    seen.record(index, key_start, key_end, &planned[index].key);
-                } else {
-                    let key = segments[start - left..start]
-                        .iter()
-                        .map(String::as_str)
-                        .chain(edit_syllables.iter().copied())
-                        .chain(segments[end..end + right].iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join("'");
-                    if seen.contains(planned, key_start, key_end, &key) {
-                        continue;
+                    let (key_start, key_end) = (start - left, end + right);
+                    if let Some(key_str) = format_edit_span_key(
+                        &mut key_buf,
+                        &segments[start - left..start],
+                        edit_syllables,
+                        &segments[end..end + right],
+                    ) {
+                        if seen.contains(planned, key_start, key_end, key_str) {
+                            continue;
+                        }
+                        let index = planned.len();
+                        planned.push(PlannedKey {
+                            start: key_start,
+                            end: key_end,
+                            key: key_str.to_owned(),
+                            penalty,
+                        });
+                        seen.record(index, key_start, key_end, &planned[index].key);
+                    } else {
+                        let key = segments[start - left..start]
+                            .iter()
+                            .map(String::as_str)
+                            .chain(edit_syllables.iter().copied())
+                            .chain(segments[end..end + right].iter().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join("'");
+                        if seen.contains(planned, key_start, key_end, &key) {
+                            continue;
+                        }
+                        let index = planned.len();
+                        planned.push(PlannedKey {
+                            start: key_start,
+                            end: key_end,
+                            key,
+                            penalty,
+                        });
+                        seen.record(index, key_start, key_end, &planned[index].key);
                     }
-                    let index = planned.len();
-                    planned.push(PlannedKey {
-                        start: key_start,
-                        end: key_end,
-                        key,
-                        penalty,
-                    });
-                    seen.record(index, key_start, key_end, &planned[index].key);
-                }
-                added += 1;
-                if added >= EDIT_KEY_BUDGET || planned.len() >= TYPO_KEY_BUDGET + EDIT_KEY_BUDGET {
-                    return;
+                    added += 1;
+                    if planned.len() >= TYPO_KEY_BUDGET + EDIT_KEY_BUDGET {
+                        return;
+                    }
+                    if added >= pass_limit {
+                        break 'readings;
+                    }
                 }
             }
         }
@@ -1536,6 +1559,26 @@ mod lazy_buffer_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a1_tail_omission_survives_early_weak_windows() {
+        let mut segments = vec!["shi".to_owned(); 18];
+        segments.extend(["guan".to_owned(), "chang".to_owned()]);
+        let mut words = vec!["是"; 18];
+        words.push("官场");
+        let mut planned = Vec::new();
+        plan_edit_keys(
+            &segments,
+            &path(&words),
+            ALL_TYPES,
+            &mut EditWindowCache::new(EDIT_WINDOW_CACHE_CAPACITY),
+            &mut planned,
+        );
+        assert!(planned
+            .iter()
+            .any(|entry| entry.start == 18 && entry.end == 20 && entry.key == "guan'chuang"));
+        assert!(planned.len() <= EDIT_KEY_BUDGET);
+    }
 
     #[test]
     fn planning_reuses_the_variant_buffer_across_positions() {

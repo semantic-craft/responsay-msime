@@ -1,4 +1,4 @@
-//! 上屏后联想的候选池与模型排序：打开候选池时词库续写多取，按打分器的总分重排后仍只给 8 条，个人习惯行留在前面，选中的行就是上屏的行。
+//! 上屏后联想的候选池与模型排序：打开候选池时词库续写多取，按打分器的总分重排后最多给 16 条，个人习惯行留在前面，选中的行就是上屏的行。
 
 use super::*;
 use crate::ordering::CandidateScorer;
@@ -23,6 +23,10 @@ CREATE TABLE tbl_3_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);
 INSERT INTO tbl_3_c VALUES('chi''dong''xi','cdx','吃东西',50);
 INSERT INTO tbl_3_c VALUES('chi''cu''shui','ccs','吃醋水',40);
 INSERT INTO tbl_3_c VALUES('chi''cu''yu','ccy','吃醋鱼',35);
+INSERT INTO tbl_3_c VALUES('chi''huo''guo','chg','吃火锅',30);
+INSERT INTO tbl_3_c VALUES('chi''mian''tiao','cmt','吃面条',25);
+INSERT INTO tbl_3_c VALUES('chi''bao''zi','cbz','吃包子',20);
+INSERT INTO tbl_3_c VALUES('chi''jiao''zi','cjz','吃饺子',15);
 CREATE TABLE tbl_1_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);
 INSERT INTO tbl_1_w VALUES('wo','w','我',1000);
 CREATE TABLE tbl_2_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);
@@ -30,7 +34,10 @@ INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',100);",
     )
 }
 
-const BY_WEIGHT: [&str; 8] = ["饭", "好", "喝", "药", "苦", "亏", "惊", "力"];
+const BY_WEIGHT: [&str; 16] = [
+    "饭", "好", "喝", "药", "苦", "亏", "惊", "力", "素", "醋", "东西", "醋水", "醋鱼", "火锅",
+    "面条", "包子",
+];
 
 /// 每次打分读到的上文和候选。
 type Calls = Arc<Mutex<Vec<(String, Vec<String>)>>>;
@@ -105,7 +112,7 @@ fn session(fixture: &Fixture, pool: bool) -> Session {
 }
 
 #[test]
-fn without_the_pool_prediction_is_the_first_eight_by_weight_and_is_never_scored() {
+fn without_the_pool_prediction_is_the_first_sixteen_by_weight_and_is_never_scored() {
     let fixture = pool_fixture();
     let mut session = session(&fixture, false);
     commit_chi(&mut session);
@@ -117,7 +124,7 @@ fn without_the_pool_prediction_is_the_first_eight_by_weight_and_is_never_scored(
 }
 
 #[test]
-fn the_pool_shows_the_same_eight_until_a_model_orders_it() {
+fn the_pool_shows_the_same_sixteen_until_a_model_orders_it() {
     let fixture = pool_fixture();
     let mut session = session(&fixture, true);
     commit_chi(&mut session);
@@ -125,7 +132,7 @@ fn the_pool_shows_the_same_eight_until_a_model_orders_it() {
 }
 
 #[test]
-fn the_model_orders_the_whole_pool_by_total_log_probability_and_keeps_eight() {
+fn the_model_orders_the_whole_pool_by_total_log_probability_and_keeps_sixteen() {
     let fixture = pool_fixture();
     let mut session = session(&fixture, true);
     commit_chi(&mut session);
@@ -136,14 +143,17 @@ fn the_model_orders_the_whole_pool_by_total_log_probability_and_keeps_eight() {
     assert!(session.candidate_revision() > revision);
     assert_eq!(
         words(&session),
-        ["醋", "东西", "饭", "好", "喝", "药", "苦", "亏"]
+        [
+            "醋", "东西", "饭", "好", "喝", "药", "苦", "亏", "惊", "力", "素", "醋水", "醋鱼",
+            "火锅", "面条", "包子"
+        ]
     );
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     let (context, candidates) = &calls[0];
     assert_eq!(context, "今天我想吃");
-    // 13 条续写全部送去打分（吃醋水 给的是 醋水），不止显示的 8 条。
-    assert_eq!(candidates.len(), 13);
+    // 17 条续写全部送去打分，显示前 16 条。
+    assert_eq!(candidates.len(), 17);
     assert!(candidates.iter().any(|text| text == "醋水"));
 }
 
@@ -239,7 +249,10 @@ fn personal_rows_stay_in_front_in_their_own_order() {
     assert!(session.order_prediction(&mut stub, ""));
     assert_eq!(
         words(&session),
-        ["火锅", "饭", "东西", "好", "喝", "药", "苦", "亏"]
+        [
+            "火锅", "饭", "东西", "好", "喝", "药", "苦", "亏", "惊", "力", "素", "醋", "醋水",
+            "醋鱼", "面条", "包子"
+        ]
     );
     let calls = calls.lock().unwrap();
     assert!(!calls[0].1.iter().any(|text| text == "火锅" || text == "饭"));
@@ -255,4 +268,75 @@ fn turning_the_pool_off_drops_the_pending_order() {
     assert!(!session.order_prediction(&mut stub, ""));
     assert!(calls.lock().unwrap().is_empty());
     assert_eq!(words(&session), BY_WEIGHT);
+}
+
+#[test]
+fn a5_prediction_raises_cap_to_sixteen() {
+    let fixture = pool_fixture();
+    let mut prediction = super::super::prediction::Prediction::new(
+        true,
+        fixture.paths().dictionary("msime-pinyin.db"),
+        true,
+        Default::default(),
+    );
+    prediction.show("吃", "chi", "吃", "", None);
+    assert_eq!(prediction.rows.len(), 16);
+    assert!(prediction.rows.iter().any(|row| row.word == "东西"));
+}
+
+#[test]
+fn a5_pool_scores_a_continuation_beyond_the_sixteen_visible_rows() {
+    let fixture = pool_fixture();
+    let mut session = session(&fixture, true);
+    commit_chi(&mut session);
+    assert!(!words(&session).iter().any(|word| word == "饺子"));
+    let (mut stub, _) = Stub::new(&[("饺子", 0.0)]);
+    assert!(session.order_prediction(&mut stub, ""));
+    assert_eq!(words(&session).len(), 16);
+    assert_eq!(words(&session)[0], "饺子");
+}
+
+#[test]
+fn a5_four_char_commit_and_readingless_mixed_seed_predict_without_learning() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_4_p(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+INSERT INTO tbl_4_p VALUES('ping''guo''shou''ji','pgsj','苹果手机',1000);
+CREATE TABLE tbl_1_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+INSERT INTO tbl_1_s VALUES('shou','s','手',100);
+CREATE TABLE tbl_4_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+INSERT INTO tbl_4_s VALUES('shou''ji''ke''yi','sjky','手机可以',500);
+CREATE TABLE tbl_2_k(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+INSERT INTO tbl_2_k VALUES('ke''yi','ky','可以',100);",
+    );
+    let mut session = fixture.session_with(|options| {
+        options.next_word_prediction = true;
+        options.learning = false;
+        options.personal_context = false;
+    });
+    type_text(&mut session, "pingguoshouji");
+    assert_eq!(
+        select_word(&mut session, "苹果手机").commit.as_deref(),
+        Some("苹果手机")
+    );
+    assert!(session.snapshot().prediction);
+    assert_eq!(words(&session), ["可以"]);
+    assert_eq!(session.select(0).commit.as_deref(), Some("可以"));
+    let mut prediction = super::super::prediction::Prediction::new(
+        true,
+        fixture.main_db(),
+        true,
+        Default::default(),
+    );
+    for seed in ["手机", "iPhone手机"] {
+        prediction.show(seed, "", seed, "", None);
+        assert_eq!(
+            prediction
+                .rows
+                .iter()
+                .map(|row| row.word.as_str())
+                .collect::<Vec<_>>(),
+            ["可以"]
+        );
+    }
+    assert!(!fixture.journal().exists());
 }

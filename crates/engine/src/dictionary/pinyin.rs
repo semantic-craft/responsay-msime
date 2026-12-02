@@ -314,24 +314,21 @@ impl PinyinDatabase {
         rows
     }
 
-    /// 上屏后的词库续词：先限定完整读音和汉字前缀，再按权重取未上屏的后缀。只遍历对应的索引范围，不反查整份词库。
     pub fn query_next_words(&self, word: &str, pinyin: &str, limit: usize) -> Vec<DictRow> {
-        let segments: Vec<String> = pinyin.split('\'').map(str::to_owned).collect();
         if !self.is_open()
-            || !crate::text::is_all_han(word)
-            || segments.len() != word.chars().count()
-            || !has_only_complete_pinyin_segments(&segments)
+            || !word.chars().next_back().is_some_and(crate::text::is_han)
             || limit == 0
         {
             return Vec::new();
         }
+        let segments: Vec<String> = pinyin.split('\'').map(str::to_owned).collect();
+        let complete = !pinyin.is_empty() && has_only_complete_pinyin_segments(&segments);
+        if !pinyin.is_empty() && !complete {
+            return Vec::new();
+        }
+        let known =
+            complete && segments.len() == word.chars().count() && crate::text::is_all_han(word);
         let limit = limit.min(32);
-        let prefix = longer_phrase_prefix(&segments);
-        let upper = key_prefix_upper_bound(&prefix);
-        let initial = segments[0].as_bytes()[0];
-        let mut result = Vec::new();
-        let has_overlay = self.overlay.has_pinyin();
-        let char_count = word.chars().count() as i64;
         let read_guard = self
             .connection
             .as_ref()
@@ -340,8 +337,96 @@ impl PinyinDatabase {
                 self.begin_read();
                 ReadTransactionGuard(self)
             });
+        let mut result = if known {
+            self.query_next_word_prefix(word, pinyin, limit)
+        } else {
+            Vec::new()
+        };
+        let suffix: String = word
+            .chars()
+            .rev()
+            .take_while(|c| crate::text::is_han(*c))
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let offsets: Vec<usize> = suffix.char_indices().map(|(offset, _)| offset).collect();
+        for offset in offsets {
+            if result.len() >= limit {
+                break;
+            }
+            let seed = &suffix[offset..];
+            let count = seed.chars().count();
+            if known && seed == word {
+                continue;
+            }
+            let readings = if known {
+                vec![join_segments(&segments[segments.len() - count..])]
+            } else {
+                let first = seed.chars().next().unwrap().to_string();
+                let mut readings = Vec::new();
+                for initial in SHIPPED_INITIALS.bytes() {
+                    let Some(table) = quanpin_table(1, initial) else {
+                        continue;
+                    };
+                    let sql = format!("SELECT key, value, weight FROM \"{table}\" WHERE value=?1 ORDER BY weight DESC LIMIT 8");
+                    let base = self.rows(&sql, [first.as_str()], Some(8));
+                    let guard = self.overlay.read();
+                    let rows = if let Some(overlay) = guard.pinyin.get(&table) {
+                        merge_pinyin_overlay_rows(base, overlay, 8, |row| row.value == first)
+                    } else {
+                        base
+                    };
+                    for row in rows {
+                        if is_intact(&row.key) && !readings.contains(&row.key) {
+                            readings.push(row.key);
+                        }
+                    }
+                }
+                readings
+            };
+            let mut rows = Vec::new();
+            for reading in readings {
+                rows.extend(self.query_next_word_prefix(seed, &reading, 32));
+            }
+            rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
+            for row in rows {
+                let key: Vec<String> = row.key.split('\'').map(str::to_owned).collect();
+                if key.len() != row.value.chars().count()
+                    || !has_only_complete_pinyin_segments(&key)
+                    || !self
+                        .query_lattice_span(&key, 32)
+                        .iter()
+                        .any(|word| word.value == row.value)
+                    || result.iter().any(|word| word.value == row.value)
+                {
+                    continue;
+                }
+                result.push(row);
+                if result.len() == limit {
+                    break;
+                }
+            }
+        }
+        drop(read_guard);
+        result
+    }
+
+    /// 上屏后的词库续词：先限定完整读音和汉字前缀，再按权重取未上屏的后缀。只遍历对应的索引范围，不反查整份词库。
+    fn query_next_word_prefix(&self, word: &str, pinyin: &str, limit: usize) -> Vec<DictRow> {
+        let segments: Vec<String> = pinyin.split('\'').map(str::to_owned).collect();
+        let limit = limit.min(32);
+        let prefix = longer_phrase_prefix(&segments);
+        let upper = key_prefix_upper_bound(&prefix);
+        let initial = segments[0].as_bytes()[0];
+        let mut result = Vec::new();
+        let has_overlay = self.overlay.has_pinyin();
+        let char_count = word.chars().count() as i64;
         // 编号表之后只有一个溢出桶；同一词面有多条读音时在 LIMIT 前去重，避免吞掉后面的建议。
-        for size in segments.len() + 1..=MAXIMUM_NUMBERED_SYLLABLES.max(segments.len()) + 1 {
+        for size in
+            char_count as usize + 1..=MAXIMUM_NUMBERED_SYLLABLES.max(char_count as usize) + 1
+        {
             let Some(table) = quanpin_table(size, initial) else {
                 continue;
             };
@@ -374,7 +459,12 @@ impl PinyinDatabase {
                             continue;
                         }
                         row.value = suffix.to_owned();
-                        row.key = row.key.strip_prefix(&prefix).unwrap_or_default().to_owned();
+                        row.key = row
+                            .key
+                            .split('\'')
+                            .skip(char_count as usize)
+                            .collect::<Vec<_>>()
+                            .join("'");
                         result.push(row);
                     }
                     continue;
@@ -397,11 +487,15 @@ impl PinyinDatabase {
                     continue;
                 }
                 row.value = suffix.to_owned();
-                row.key = row.key.strip_prefix(&prefix).unwrap_or_default().to_owned();
+                row.key = row
+                    .key
+                    .split('\'')
+                    .skip(char_count as usize)
+                    .collect::<Vec<_>>()
+                    .join("'");
                 result.push(row);
             }
         }
-        drop(read_guard);
         result.sort_by(|left, right| {
             right
                 .weight
@@ -2142,6 +2236,38 @@ mod tests {
             .is_empty());
         assert!(database.query_longer_phrases(&segments, 0, 12).is_empty());
         assert!(database.query_longer_phrases(&segments, 3, 0).is_empty());
+    }
+
+    #[test]
+    fn a5_suffix_backoff_without_reading_and_after_four_char_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = pinyin_db(
+            directory.path(),
+            &[
+                ("tbl_1_p", "ping", "苹", 100),
+                ("tbl_1_g", "guo", "果", 100),
+                ("tbl_1_s", "shou", "手", 100),
+                ("tbl_1_j", "ji", "机", 100),
+                ("tbl_2_s", "shou'ji", "手机", 200),
+                ("tbl_2_k", "ke'yi", "可以", 100),
+                ("tbl_2_y", "yi'zi", "椅子", 100),
+                ("tbl_2_p", "ping'guo", "苹果", 100),
+                ("tbl_4_s", "shou'ji'ke'yi", "手机可以", 1000),
+                ("tbl_4_s", "shou'ji'yi'zi", "手机椅子", 900),
+                ("tbl_3_s", "shou'ji'yi", "手机椅", 5000),
+            ],
+        );
+        let database = PinyinDatabase::open(&path);
+        for (word, pinyin) in [
+            ("手机", ""),
+            ("苹果手机", "ping'guo'shou'ji"),
+            ("iPhone手机", ""),
+            ("苹果手机", "ping'guo"),
+        ] {
+            let rows = database.query_next_words(word, pinyin, 16);
+            assert_eq!(values(&rows), ["可以", "椅子"], "{word}/{pinyin}");
+            assert_eq!(rows[0].key, "ke'yi");
+        }
     }
 
     #[test]
