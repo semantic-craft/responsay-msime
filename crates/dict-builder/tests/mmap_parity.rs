@@ -34,6 +34,44 @@ use anyhow::{ensure, Context, Result};
 use msime_engine::format::mmap as f;
 use sha2::{Digest, Sha256};
 
+#[derive(Debug, PartialEq, Eq)]
+struct Metadata {
+    excluded: Vec<(String, u32)>,
+    quick: Vec<Row>,
+}
+fn advance(at: &mut usize, len: usize) -> Result<usize> {
+    let start = *at;
+    *at = at.checked_add(len).context("metadata offset overflow")?;
+    Ok(start)
+}
+fn sqlite_metadata(db: &rusqlite::Connection) -> Metadata {
+    let excluded = db
+        .prepare("SELECT value,exempt FROM sentence_excluded ORDER BY value")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    Metadata {
+        excluded,
+        quick: sql_rows(
+            db,
+            "SELECT key,value,weight FROM quick_parases ORDER BY key,weight DESC,value",
+            &[],
+        ),
+    }
+}
+fn reverse_sql(db: &rusqlite::Connection) -> String {
+    let tables:Vec<String>=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'tbl_1_[a-z]' ORDER BY name").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    format!(
+        "SELECT key,value,weight FROM ({}) WHERE value=?1 ORDER BY weight DESC,value,key",
+        tables
+            .into_iter()
+            .map(|t| format!("SELECT key,value,weight FROM {t}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ")
+    )
+}
 fn u32_at(b: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
         b.get(at..at.checked_add(4).context("overflow")?)
@@ -82,7 +120,11 @@ impl<'a> Reader<'a> {
             u64_at(b, 8)? == b.len() as u64 && b.len().is_multiple_of(8),
             "file length"
         );
-        let count = if english { 4 } else { f::PINYIN_SECTIONS.len() };
+        let count = if english {
+            f::ENGLISH_SECTIONS.len()
+        } else {
+            f::PINYIN_SECTIONS.len()
+        };
         ensure!(u32_at(b, 16)? as usize == count, "section count");
         ensure!(b.get(56..64) == Some(&[0; 8]), "reserved header");
         let payload = b.get(64..).context("payload")?;
@@ -161,7 +203,7 @@ impl<'a> Reader<'a> {
         for (s, w) in [
             (1, 8),
             (3, 12),
-            (4, 8),
+            (4, f::POSTING_SIZE),
             (6, 8),
             (7, 8),
             (9, 8),
@@ -176,9 +218,9 @@ impl<'a> Reader<'a> {
             self.s[1].len() == 208 * 8 && self.s[3].len() >= 12 && self.s[6].len() >= 8,
             "directory"
         );
-        self.validate_metadata()?;
+        self.metadata()?;
         let n = self.s[3].len() / 12 - 1;
-        let posts = self.s[4].len() / 8;
+        let posts = self.s[4].len() / f::POSTING_SIZE;
         let mut previous = (0, 0);
         for i in 0..=n {
             let off = self.field(3, i * 3);
@@ -310,11 +352,21 @@ impl<'a> Reader<'a> {
                 && self.field(11, sentinel + 1) == previous_end,
             "prefix sentinel"
         );
+        let mut covered = 0;
+        let mut previous_char = None;
+        let prefix_count = self.s[11].len() / 8 - 1;
         for r in self.s[13].chunks_exact(12) {
             let cp = u32_at(r, 0)?;
             let a = u32_at(r, 4)? as usize;
             let z = u32_at(r, 8)? as usize;
-            ensure!(a < z && z < self.s[11].len() / 8, "first char bounds");
+            ensure!(
+                previous_char.is_none_or(|previous| cp > previous),
+                "first chars must be strictly sorted"
+            );
+            ensure!(
+                a == covered && a < z && z <= prefix_count,
+                "first char coverage"
+            );
             for i in a..z {
                 ensure!(
                     self.index_text(5, 11, i)
@@ -322,36 +374,66 @@ impl<'a> Reader<'a> {
                     "first char index"
                 );
             }
+            covered = z;
+            previous_char = Some(cp);
         }
+        ensure!(covered == prefix_count, "incomplete first char coverage");
         Ok(())
     }
-    fn validate_metadata(&self) -> Result<()> {
+    fn metadata(&self) -> Result<Metadata> {
         let b = self.s[0];
         let mut at = 0;
+        let mut result = Metadata {
+            excluded: Vec::new(),
+            quick: Vec::new(),
+        };
         for quick in [false, true] {
-            let count = u32_at(b, at)? as usize;
-            at += 4;
+            let count = u32_at(b, advance(&mut at, 4)?)? as usize;
             ensure!(count <= b.len() / 8, "metadata count");
             for _ in 0..count {
-                let len = u32_at(b, at)? as usize;
-                let second = u32_at(b, at + 4)? as usize;
-                at += 8;
-                let value_len = if quick {
-                    let _ = u32_at(b, at)?;
-                    at += 4;
-                    second
+                let len = u32_at(b, advance(&mut at, 4)?)? as usize;
+                let second = u32_at(b, advance(&mut at, 4)?)?;
+                let weight = if quick {
+                    u32_at(b, advance(&mut at, 4)?)?
                 } else {
                     ensure!(second <= 1, "exempt");
                     0
                 };
-                let _ = self.text(0, at, at + len)?;
-                at += len;
-                let _ = self.text(0, at, at + value_len)?;
-                at += value_len;
+                let start = advance(&mut at, len)?;
+                let first = self.text(0, start, at)?.to_owned();
+                if quick {
+                    let start = advance(&mut at, second as usize)?;
+                    result.quick.push(Row {
+                        key: first,
+                        value: self.text(0, start, at)?.to_owned(),
+                        weight: u64::from(weight),
+                    });
+                } else {
+                    result.excluded.push((first, second));
+                }
             }
         }
         ensure!(at == b.len(), "metadata tail");
-        Ok(())
+        Ok(result)
+    }
+    fn reverse(&self, c: char) -> Vec<Row> {
+        let (mut lo, mut hi) = (0, self.s[6].len() / 8 - 1);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.field(6, mid * 2) < c as usize {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if self.field(6, lo * 2) != c as usize {
+            return vec![];
+        }
+        let mut rows: Vec<_> = (self.field(6, lo * 2 + 1)..self.field(6, lo * 2 + 3))
+            .map(|i| self.row(self.field(7, i * 2), self.field(7, i * 2 + 1)))
+            .collect();
+        rows.sort_by(rank);
+        rows
     }
     fn index_text(&self, pool: usize, dir: usize, i: usize) -> &'a str {
         let off = self.field(dir, i * 2);
@@ -465,9 +547,36 @@ impl Reader<'_> {
         self.next_pool(prefix, 16)
     }
     fn next_pool(&self, prefix: &str, limit: usize) -> Vec<Row> {
-        let Some(i) = self.lookup(5, 11, prefix) else {
+        let Some(cp) = prefix.chars().next().map(|c| c as usize) else {
             return vec![];
         };
+        let count = self.s[13].len() / 12;
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.field(13, mid * 3) < cp {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == count || self.field(13, lo * 3) != cp {
+            return vec![];
+        }
+        let end = self.field(13, lo * 3 + 2);
+        let (mut lo, mut hi) = (self.field(13, lo * 3 + 1), end);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.index_text(5, 11, mid) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == end || self.index_text(5, 11, lo) != prefix {
+            return vec![];
+        }
+        let i = lo;
         let value_cut = self.field(11, i * 2) & 15;
         (self.field(11, i * 2 + 1)..self.field(11, i * 2 + 3))
             .take(limit)
@@ -594,15 +703,22 @@ fn table(b: usize) -> String {
     msime_engine::format::quanpin_table(b / 26 + 1, b'a' + (b % 26) as u8).unwrap()
 }
 fn source() -> Option<std::path::PathBuf> {
-    let p = std::env::var_os("MSIME_MMAP_SOURCE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new("/Users/xianweizhang/Projects/responsay-ios/build/Lexicon").to_owned()
-        });
+    let p = [
+        "MSIME_LEXICON_DIR",
+        "eval_resources",
+        "MSIME_MMAP_SOURCE",
+        "MSIME_TEST_LEXICON_DIR",
+    ]
+    .into_iter()
+    .find_map(std::env::var_os)
+    .map(std::path::PathBuf::from)
+    .unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../responsay-ios/build/Lexicon")
+    });
     if p.join("msime-pinyin.db").is_file() && p.join("msime-english.db").is_file() {
         Some(p)
     } else {
-        eprintln!("skipped: real Lexicon databases absent; set MSIME_MMAP_SOURCE");
+        eprintln!("skipped: real Lexicon databases absent; set MSIME_LEXICON_DIR");
         None
     }
 }
@@ -625,14 +741,27 @@ fn real_pinyin_parity() {
     }
     assert!(bytes.len() < 60 * 1024 * 1024);
     let second = pinyin_mmap::build(&input).unwrap();
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    std::fs::write(a.path().join("msime-pinyin.mmap"), &bytes).unwrap();
-    std::fs::write(b.path().join("msime-pinyin.mmap"), &second).unwrap();
     assert_eq!(Sha256::digest(&bytes), Sha256::digest(&second));
     drop(second);
     let r = Reader::open(&bytes, false).unwrap();
     let db = pinyin_mmap::read_only(&input).unwrap();
+    assert_eq!(r.metadata().unwrap(), sqlite_metadata(&db));
+    let reverse_sql = reverse_sql(&db);
+    let chars: Vec<_> = r.s[6]
+        .chunks_exact(8)
+        .filter_map(|row| char::from_u32(u32_at(row, 0).unwrap()))
+        .filter(|c| all_han(&c.to_string()))
+        .collect();
+    assert!(chars.len() >= 200);
+    for i in 0..200 {
+        let c = chars[i * chars.len() / 200];
+        assert_eq!(
+            r.reverse(c),
+            sql_rows(&db, &reverse_sql, &[&c.to_string()]),
+            "reverse {c}"
+        );
+    }
+    eprintln!("metadata rows matched SQLite; 200 Han reverse queries passed");
     let exists = |b| {
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
@@ -771,10 +900,6 @@ fn real_english_parity() {
     );
     assert!(bytes.len() < 5 * 1024 * 1024 / 2);
     let second = english_mmap::build(&input).unwrap();
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    std::fs::write(a.path().join("msime-english.mmap"), &bytes).unwrap();
-    std::fs::write(b.path().join("msime-english.mmap"), &second).unwrap();
     assert_eq!(Sha256::digest(&bytes), Sha256::digest(&second));
     let r = Reader::open(&bytes, true).unwrap();
     let db = pinyin_mmap::read_only(&input).unwrap();
@@ -884,7 +1009,7 @@ fn synthetic_roundtrip_bounds_metadata_reverse_and_corruption() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("p.db");
     let db = rusqlite::Connection::open(&p).unwrap();
-    db.execute_batch("CREATE TABLE tbl_1_a(key TEXT,jp TEXT,value TEXT,weight INTEGER); INSERT INTO tbl_1_a VALUES('a','a','啊',42),('ai','a','爱',4294967295),('ai','a','爱',1),('ai','a','𠮷',7); CREATE TABLE tbl_2_a(key TEXT,jp TEXT,value TEXT,weight INTEGER); INSERT INTO tbl_2_a VALUES('a''ai','aa','啊爱',100); CREATE TABLE sentence_excluded(value TEXT,exempt INTEGER); INSERT INTO sentence_excluded VALUES('合成',0),('合成豁免',1); CREATE TABLE quick_parases(key TEXT,value TEXT,weight INTEGER); INSERT INTO quick_parases VALUES('test','合成值',1);").unwrap();
+    db.execute_batch("CREATE TABLE tbl_1_a(key TEXT,jp TEXT,value TEXT,weight INTEGER); INSERT INTO tbl_1_a VALUES('a','a','啊',42),('ai','a','爱',4294967295),('ai','a','爱',1),('ai','a','𠮷',7); CREATE TABLE tbl_2_a(key TEXT,jp TEXT,value TEXT,weight INTEGER); INSERT INTO tbl_2_a VALUES('a''ai','aa','啊爱',100),('ai''a','aa','爱啊',90),('ai''ai','aa','𠮷爱',80); CREATE TABLE sentence_excluded(value TEXT,exempt INTEGER); INSERT INTO sentence_excluded VALUES('合成',0),('合成豁免',1); CREATE TABLE quick_parases(key TEXT,value TEXT,weight INTEGER); INSERT INTO quick_parases VALUES('test','合成值',1);").unwrap();
     let bytes = pinyin_mmap::build(&p).unwrap();
     let r = Reader::open(&bytes, false).unwrap();
     assert_eq!(
@@ -895,7 +1020,11 @@ fn synthetic_roundtrip_bounds_metadata_reverse_and_corruption() {
         [u32::MAX as u64, 7, 1]
     );
     assert_eq!(r.next("啊")[0].value, "爱");
-    assert_eq!(u32_at(r.s[0], 0).unwrap(), 2);
+    assert_eq!(r.metadata().unwrap(), sqlite_metadata(&db));
+    let sql = reverse_sql(&db);
+    for c in ['啊', '爱', '𠮷', '无'] {
+        assert_eq!(r.reverse(c), sql_rows(&db, &sql, &[&c.to_string()]));
+    }
     assert_eq!(r.s[7].len() / 8, 4);
     assert_eq!(
         r.s[6]
@@ -905,6 +1034,30 @@ fn synthetic_roundtrip_bounds_metadata_reverse_and_corruption() {
         ['啊' as u32, '爱' as u32, '𠮷' as u32, u32::MAX]
     );
     corruption(&bytes, false);
+    let index_at = u64_at(&bytes, 64 + 13 * 16).unwrap() as usize;
+    for swapped in [false, true] {
+        let mut bad = bytes.clone();
+        let first = bad[index_at..index_at + 12].to_vec();
+        if swapped {
+            let second = bad[index_at + 12..index_at + 24].to_vec();
+            bad[index_at..index_at + 12].copy_from_slice(&second);
+        }
+        bad[index_at + 12..index_at + 24].copy_from_slice(&first);
+        rehash(&mut bad);
+        rejected(&bad, false);
+    }
+    let mut empty = bytes.clone();
+    empty.truncate(index_at);
+    empty[8..16].copy_from_slice(&(index_at as u64).to_le_bytes());
+    empty[72 + 13 * 16..80 + 13 * 16].copy_from_slice(&0u64.to_le_bytes());
+    rehash(&mut empty);
+    rejected(&empty, false);
+    let mut missing_index = Reader {
+        s: r.s.clone(),
+        english: false,
+    };
+    missing_index.s[13] = &[];
+    assert!(missing_index.next_pool("啊", 24).is_empty());
     db.execute_batch("CREATE TEMP TABLE shuffled AS SELECT * FROM tbl_1_a ORDER BY rowid DESC; DELETE FROM tbl_1_a; INSERT INTO tbl_1_a SELECT * FROM shuffled; VACUUM;").unwrap();
     assert_eq!(
         bytes,
@@ -951,4 +1104,29 @@ fn synthetic_roundtrip_bounds_metadata_reverse_and_corruption() {
     db.execute("UPDATE english_words SET weight=-1", [])
         .unwrap();
     assert!(english_mmap::build(&en).is_err());
+}
+
+#[test]
+fn invalid_jianpin_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("p.db");
+    let db = rusqlite::Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE tbl_1_a(key TEXT,jp TEXT,value TEXT,weight INTEGER)")
+        .unwrap();
+    for jp in ["", "A", "a1", "ā"] {
+        db.execute("INSERT INTO tbl_1_a VALUES('a',?1,'啊',1)", [jp])
+            .unwrap();
+        assert!(pinyin_mmap::build(&p).is_err(), "accepted jp {jp:?}");
+        db.execute("DELETE FROM tbl_1_a", []).unwrap();
+    }
+}
+#[test]
+fn future_sqlite_schema_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("p.db");
+    let db = rusqlite::Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT); INSERT INTO metadata VALUES('format_version','2');").unwrap();
+    assert!(pinyin_mmap::read_only(&p).is_err());
+    db.execute("UPDATE metadata SET value='1'", []).unwrap();
+    assert!(pinyin_mmap::read_only(&p).is_ok());
 }

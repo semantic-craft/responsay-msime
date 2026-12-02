@@ -110,6 +110,9 @@ fn is_environmental(error: &rusqlite::Error) -> bool {
 pub mod mmap {
     pub const PINYIN_MAGIC: &[u8; 4] = b"MSQP";
     pub const ENGLISH_MAGIC: &[u8; 4] = b"MSEN";
+    /// v1 是键盘只读热路径契约：MSQP 覆盖全拼主表、单字反查、简拼、top-24 的 3/2/1 字续词与元数据，
+    /// 不含桌面导入用的多字 exact_hanzi_pinyin；MSEN 仅覆盖 english_words，
+    /// 不含桌面释义表 en_zh_glosses / zh_en_glosses。
     pub const VERSION: u32 = 1;
     pub const HEADER_SIZE: usize = 64;
     pub const SECTION_SIZE: usize = 16;

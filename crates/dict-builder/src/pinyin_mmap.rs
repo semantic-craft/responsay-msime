@@ -13,6 +13,12 @@ pub(crate) fn read_only(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.execute_batch("BEGIN")?;
+    format::check_format_version(
+        &db,
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("dictionary"),
+    )?;
     Ok(db)
 }
 
@@ -148,6 +154,10 @@ pub(crate) fn build(path: &Path) -> Result<Vec<u8>> {
             while let Some(r) = rows.next()? {
                 let key: String = r.get(0)?;
                 let code: String = r.get(1)?;
+                ensure!(
+                    !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase()),
+                    "invalid jianpin: {code}"
+                );
                 let value: String = r.get(2)?;
                 let weight =
                     u32::try_from(r.get::<_, i64>(3)?).context("pinyin weight exceeds u32")?;
@@ -261,6 +271,10 @@ pub(crate) fn build(path: &Path) -> Result<Vec<u8>> {
     }
     let mut first_chars: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     for (prefix_idx, (prefix, refs)) in assoc.into_iter().enumerate() {
+        ensure!(
+            prefix.len() <= 15,
+            "continuation prefix exceeds 4-bit length"
+        );
         let off = values[&postings[refs[0] as usize].value];
         let start = u32_len(sections[12].len() / 4)?;
         let count = prefix.chars().count();
