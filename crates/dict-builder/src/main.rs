@@ -28,6 +28,7 @@ mod cleanse_report;
 mod curation;
 mod custom_ceiling;
 mod english;
+mod english_mmap;
 mod english_supplement;
 mod hanja;
 mod hkcancor;
@@ -41,6 +42,7 @@ mod msime;
 mod ngram;
 mod others;
 mod pinyin;
+mod pinyin_mmap;
 mod places;
 mod places_supplement;
 mod private_file;
@@ -72,6 +74,8 @@ use crate::sources::{sha256_file, Dictionary, Lock, Sources};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Stage {
+    /// 只读现有 SQLite 词库，离线编译 mmap，不运行数据库生成阶段。
+    Mmap,
     /// Quanpin tables in msime-pinyin.db (tbl_{1..7,others}_{initial})
     Quanpin,
     /// 按 --dictionary checkout 登记的万象词库（sources/pinyin/wanxiang/）重算全拼表里与万象共有的行的权重；curation/pinyin-reweight.txt 打开第二步。checkout 没有登记 rime-wanxiang 时什么也不做。
@@ -159,8 +163,11 @@ struct Arguments {
     #[arg(long, required_unless_present = "list")]
     out: Option<PathBuf>,
     /// Where pinned sources are downloaded and reused from (about 500 MB for a full build).
-    #[arg(long, required_unless_present = "list")]
+    #[arg(long, required_unless_present_any = ["list", "only"])]
     cache: Option<PathBuf>,
+    /// mmap 的现有数据库目录；省略时读取 --out。
+    #[arg(long)]
+    mmap_source: Option<PathBuf>,
     /// Fail instead of downloading a source that is not cached.
     #[arg(long)]
     offline: bool,
@@ -1546,6 +1553,7 @@ impl Build {
 
     fn run(&self, stage: Stage) -> Result<String> {
         match stage {
+            Stage::Mmap => bail!("mmap requires a standalone --only mmap invocation"),
             Stage::Quanpin => {
                 let (single_chars, whitelist, phrases) = self.quanpin_inputs()?;
                 let inputs = msime::QuanpinInputs {
@@ -2098,7 +2106,7 @@ fn main() -> Result<()> {
         }
     }
     if arguments.list {
-        for stage in STAGES {
+        for stage in STAGES.into_iter().chain([Stage::Mmap]) {
             let value = stage.to_possible_value().context("stage without a name")?;
             println!(
                 "{:<20} {}",
@@ -2111,6 +2119,31 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if arguments.only.contains(&Stage::Mmap) {
+        anyhow::ensure!(
+            arguments.only == [Stage::Mmap] && arguments.skip.is_empty(),
+            "--only mmap must run alone"
+        );
+        let out = arguments.out.as_deref().context("--out is required")?;
+        let source = arguments.mmap_source.as_deref().unwrap_or(out);
+        let started = Instant::now();
+        let pinyin = pinyin_mmap::build(&source.join("msime-pinyin.db"))?;
+        let english = english_mmap::build(&source.join("msime-english.db"))?;
+        std::fs::create_dir_all(out)?;
+        for (name, bytes) in [
+            ("msime-pinyin.mmap", pinyin),
+            ("msime-english.mmap", english),
+        ] {
+            std::fs::write(out.join(name), &bytes)?;
+            eprintln!("[mmap] {name}: {} bytes", bytes.len());
+        }
+        eprintln!("[mmap] built in {:.3}s", started.elapsed().as_secs_f64());
+        return Ok(());
+    }
+    anyhow::ensure!(
+        arguments.mmap_source.is_none(),
+        "--mmap-source requires --only mmap"
+    );
     let (Some(out), Some(cache)) = (arguments.out, arguments.cache) else {
         bail!("--out and --cache are required");
     };
