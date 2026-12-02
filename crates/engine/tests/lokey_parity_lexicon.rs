@@ -532,3 +532,72 @@ fn a1_a4_corrections_commit_all_typed_keys() {
         assert!(session.snapshot().preedit.is_empty(), "{input}");
     }
 }
+
+#[test]
+fn audit_clean_two_syllable_words_keep_the_first_seat() {
+    let Some(lexicon) = lexicon_dir() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = build_session(&lexicon, temp.path());
+    let mut failures = Vec::new();
+    for (input, expected) in [
+        ("jushi", "局势"),
+        ("dushi", "都市"),
+        ("yuxi", "预习"),
+        ("erqi", "二期"),
+        ("bijia", "比价"),
+        ("rugu", "入股"),
+        ("zhonggu", "中古"),
+        ("shouxin", "手心"),
+        ("haisi", "害死"),
+        ("danran", "淡然"),
+        ("xueshen", "学神"),
+        ("fanfa", "犯法"),
+        ("qisi", "气死"),
+    ] {
+        let words = top_candidates(&mut session, input, 5);
+        if words.first().map(String::as_str) != Some(expected) {
+            failures.push((input, expected, words));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn audit_long_tail_uses_touch_projection() {
+    use msime_engine::touch::{KeyGeometry, KeyTouch};
+    let Some(lexicon) = lexicon_dir() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = build_session(&lexicon, temp.path());
+    let mut keys = [[0.0f32; 4]; 26];
+    for (letters, left, y) in [
+        ("qwertyuiop", 5.0, 7.0),
+        ("asdfghjkl", 10.0, 21.0),
+        ("zxcvbnm", 20.0, 35.0),
+    ] {
+        for (column, letter) in letters.bytes().enumerate() {
+            keys[usize::from(letter - b'a')] = [left + 10.0 * column as f32, y, 10.0, 14.0];
+        }
+    }
+    session.set_key_geometry(Some(Arc::new(
+        KeyGeometry::new(5, &keys, None, &[]).unwrap(),
+    )));
+    let input = "jintianwomendouzaixuexizhongwenpinyindeshihouqingninlaibangwouanchang";
+    for byte in input.bytes() {
+        session.set_key_touch(Some(KeyTouch {
+            dx: 0,
+            dy: 0,
+            copy: 0,
+        }));
+        session.character(byte, false);
+    }
+    let snapshot = session.snapshot();
+    assert_eq!(
+        snapshot.candidates.first().map(|item| item.word.as_ref()),
+        Some("今天我们都在学习中文拼音的时候请您来帮我关窗")
+    );
+    session.set_caret(Some(input.len()));
+    assert_eq!(
+        session.command(Command::CommitCandidate).commit.as_deref(),
+        Some("今天我们都在学习中文拼音的时候请您来帮我关窗")
+    );
+}

@@ -592,7 +592,18 @@ fn plan_edit_keys_skipping(
     let mut added = 0;
     let mut seen = SpanKeyDedupIndex::new();
     let mut key_buf = [0u8; MAX_TYPO_SPAN_SYLLABLES * (MAX_SYLLABLE_LENGTH + 1)];
-    let tail_start = n.saturating_sub(MAX_EDIT_WINDOW_SYLLABLES);
+    let tail_width = literal_best
+        .words
+        .last()
+        .map_or(MAX_EDIT_WINDOW_SYLLABLES, |word| {
+            word.chars().count().clamp(2, MAX_EDIT_WINDOW_SYLLABLES)
+        });
+    let tail_start = n.saturating_sub(tail_width);
+    let mut tail_indices: Vec<_> = (0..readings.len())
+        .filter(|&index| readings[index].0 >= tail_start)
+        .collect();
+    tail_indices
+        .sort_by_key(|&index| (readings[index].3.kind, std::cmp::Reverse(readings[index].0)));
     for tail_pass in [true, false] {
         let pass_limit = if tail_pass {
             EDIT_KEY_BUDGET / 4
@@ -602,12 +613,9 @@ fn plan_edit_keys_skipping(
         if tail_pass && n <= MAX_EDIT_WINDOW_SYLLABLES {
             continue;
         }
-        'readings: for index in 0..readings.len() {
-            let index = if tail_pass {
-                readings.len() - 1 - index
-            } else {
-                index
-            };
+        let reserved = tail_indices.iter().copied().filter(|_| tail_pass);
+        let regular = (0..readings.len()).filter(|_| !tail_pass);
+        'readings: for index in reserved.chain(regular) {
             let (start, end, _, edit) = &readings[index];
             if tail_pass && *start < tail_start {
                 continue;
@@ -623,6 +631,9 @@ fn plan_edit_keys_skipping(
                         continue;
                     }
                     let (key_start, key_end) = (start - left, end + right);
+                    if tail_pass && key_start < tail_start {
+                        continue;
+                    }
                     if let Some(key_str) = format_edit_span_key(
                         &mut key_buf,
                         &segments[start - left..start],
@@ -1559,6 +1570,32 @@ mod lazy_buffer_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_tail_budget_keeps_cheaper_edits_first() {
+        let mut segments = vec!["shi".to_owned(); 18];
+        segments.extend(["wen".to_owned(), "it".to_owned()]);
+        let mut planned = Vec::new();
+        plan_edit_keys(
+            &segments,
+            &path(&[]),
+            ALL_TYPES,
+            &mut EditWindowCache::new(EDIT_WINDOW_CACHE_CAPACITY),
+            &mut planned,
+        );
+        let tail: Vec<_> = planned
+            .iter()
+            .filter(|entry| entry.start >= segments.len() - MAX_EDIT_WINDOW_SYLLABLES)
+            .take(EDIT_KEY_BUDGET / 4)
+            .map(|entry| entry.penalty)
+            .collect();
+        assert_eq!(tail.first(), Some(&20.0));
+        assert!(tail.windows(2).all(|pair| pair[0] <= pair[1]), "{tail:?}");
+        assert!(planned
+            .iter()
+            .take(EDIT_KEY_BUDGET / 4)
+            .any(|entry| entry.key == "wen'ti"));
+    }
 
     #[test]
     fn a1_tail_omission_survives_early_weak_windows() {

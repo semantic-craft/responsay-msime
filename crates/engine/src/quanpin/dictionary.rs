@@ -1170,7 +1170,7 @@ impl QuanpinDictionary {
                         .filter(|s| s.iter().any(Option::is_some))
                         .zip(key_geometry)
                     {
-                        resolve_series_query_with_touch(
+                        resolve_long_tail_query(
                             raw,
                             segments,
                             types,
@@ -1179,7 +1179,7 @@ impl QuanpinDictionary {
                             &touch_tuning,
                         )
                     } else {
-                        resolve_long_tail_query(raw, segments, types)
+                        resolve_long_tail_query(raw, segments, types, &[], None, &touch_tuning)
                     }
                 },
                 |resolution| {
@@ -1400,6 +1400,9 @@ impl QuanpinDictionary {
             .query_lattice_span(segments, 1)
             .first()
             .map_or(0, |row| row.weight);
+        if literal_weight > 2_000 {
+            return;
+        }
         let mut cuts = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
             for typo in syllable_typos(segment) {
@@ -1419,14 +1422,22 @@ impl QuanpinDictionary {
             .query_exact_segmentations_keyed_flat(&cuts, 32)
             .into_iter()
             .find(|row| {
-                row.weight >= 100_000
-                    && row.weight >= literal_weight.max(1).saturating_mul(100)
+                row.weight >= 250_000
+                    && row.weight >= literal_weight.max(1).saturating_mul(500)
                     && count_han_chars(&row.value) == 2
                     && !options.offensive.is_offensive(&row.value)
                     && result.first().is_none_or(|literal| {
-                        !literal.sentence_association
-                            || crate::lattice::decode::edge_log_prob(row.weight, 2, &options)
-                                > literal.weight as f64 / 1000.0 + 4.0
+                        let literal_score = if literal.sentence_association {
+                            literal.weight as f64 / 1000.0
+                        } else {
+                            crate::lattice::decode::edge_log_prob(
+                                literal.weight,
+                                count_han_chars(&literal.word),
+                                &options,
+                            )
+                        };
+                        crate::lattice::decode::edge_log_prob(row.weight, 2, &options)
+                            > literal_score + 4.0
                     })
             })
         else {
@@ -2628,7 +2639,7 @@ impl QuanpinDictionary {
                     .filter(|s| s.iter().any(Option::is_some))
                     .zip(key_geometry)
                 {
-                    resolve_series_query_with_touch(
+                    resolve_long_tail_query(
                         raw,
                         &segments,
                         types,
@@ -2637,7 +2648,7 @@ impl QuanpinDictionary {
                         &touch_tuning,
                     )
                 } else {
-                    resolve_series_query(raw, &segments, types)
+                    resolve_long_tail_query(raw, &segments, types, &[], None, &touch_tuning)
                 }
             },
             project,
@@ -3377,8 +3388,19 @@ fn path_cache_key<'a>(raw: &'a str, segmentation: &'a str) -> &'a str {
     }
 }
 
-fn resolve_long_tail_query(raw: &str, segments: &[String], types: u32) -> SeriesResolution {
-    let result = resolve_series_query(raw, segments, types);
+fn resolve_long_tail_query(
+    raw: &str,
+    segments: &[String],
+    types: u32,
+    touches: &[Option<KeyTouch>],
+    geometry: Option<&KeyGeometry>,
+    tuning: &TouchTuning,
+) -> SeriesResolution {
+    let result = if geometry.is_some() {
+        resolve_series_query_with_touch(raw, segments, types, touches, geometry, tuning)
+    } else {
+        resolve_series_query(raw, segments, types)
+    };
     if raw.len() <= 64
         || raw.len() > 128
         || raw.contains('\'')
@@ -3387,7 +3409,8 @@ fn resolve_long_tail_query(raw: &str, segments: &[String], types: u32) -> Series
     {
         return result;
     }
-    for split in raw.len().saturating_sub(24)..raw.len().saturating_sub(8) {
+    let mut attempts = 0;
+    for split in (raw.len().saturating_sub(64)..raw.len()).rev() {
         if !raw.is_char_boundary(split) {
             continue;
         }
@@ -3395,8 +3418,25 @@ fn resolve_long_tail_query(raw: &str, segments: &[String], types: u32) -> Series
         if prefix.is_empty() || !has_only_complete_pinyin_segments(&prefix) {
             continue;
         }
+        if prefix
+            .last()
+            .is_some_and(|last| is_intact(&format!("{last}{}", raw.as_bytes()[split] as char)))
+        {
+            continue;
+        }
+        attempts += 1;
+        if attempts > 8 {
+            break;
+        }
         let tail = crate::pinyin::segment::cut_one_piece_min_segments(&raw[split..], true);
-        let mut corrected = resolve_series_query(&raw[split..], &tail, types);
+        let mut corrected = resolve_series_query_with_touch(
+            &raw[split..],
+            &tail,
+            types,
+            touches.get(split..).unwrap_or_default(),
+            geometry,
+            tuning,
+        );
         if !corrected.corrected_input {
             continue;
         }
@@ -3939,3 +3979,28 @@ mod online_cache_update_tests;
 #[cfg(test)]
 #[path = "dictionary/online_beam_context_tests.rs"]
 mod online_beam_context_tests;
+
+#[cfg(test)]
+#[test]
+fn audit_long_tail_preserves_complete_syllable_boundaries() {
+    let raw = format!("{}wobangwouanchang", "shijian".repeat(9));
+    let result = resolve_long_tail_query(
+        &raw,
+        &[],
+        autocorrect_type::TRANSPOSITION
+            | autocorrect_type::NEIGHBOR
+            | autocorrect_type::MISSING_OR_EXTRA,
+        &[],
+        None,
+        &TouchTuning::default(),
+    );
+    assert!(result.corrected_input);
+    let prefix: Vec<String> = (0..9)
+        .flat_map(|_| ["shi".to_owned(), "jian".to_owned()])
+        .collect();
+    assert!(
+        result.corrected.starts_with(&prefix),
+        "{}",
+        result.segmentation
+    );
+}

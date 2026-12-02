@@ -12,8 +12,8 @@ use crate::user_dictionary::ngram_store::PersonalNgramStore;
 
 const LIMIT: usize = 16;
 
-/// 打开候选池（[`Prediction::set_pool`]）时词库续写多取到几条，模型排过之后仍只给 [`LIMIT`] 条。与 `PinyinDatabase::query_next_words` 每张表的上限相同。
-pub(super) const POOL: usize = 32;
+/// 打开候选池（[`Prediction::set_pool`]）时词库续写多取到几条，模型排过之后仍只给 [`LIMIT`] 条。
+pub(super) const POOL: usize = 24;
 
 struct PendingPrediction {
     word: String,
