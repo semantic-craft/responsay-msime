@@ -79,24 +79,87 @@ pub fn collect_typo_edges(
     literal_best: &SentencePath,
     autocorrect_types: u32,
 ) -> Vec<TypoEdge> {
-    let mut planned = plan_keys(profile, segments, literal_best, autocorrect_types);
-    plan_tail_keys(profile, segments, autocorrect_types, &mut planned);
-    plan_edit_keys(
+    collect_typo_edges_with_scale(
+        database,
+        span_cache,
+        edit_cache,
+        profile,
         segments,
         literal_best,
         autocorrect_types,
+        QUANPIN_TYPO_PENALTY_SCALE,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_corrected_cut_typo_edges(
+    database: &PinyinDatabase,
+    span_cache: &mut FifoCache<String, Vec<DictRow>>,
+    edit_cache: &mut EditWindowCache,
+    profile: &PersonalTypoProfile,
+    segments: &[String],
+    literal_best: &SentencePath,
+    autocorrect_types: u32,
+    skip_positions: u64,
+) -> Vec<TypoEdge> {
+    collect_typo_edges_with_scale(
+        database,
+        span_cache,
+        edit_cache,
+        profile,
+        segments,
+        literal_best,
+        autocorrect_types,
+        CORRECTED_INPUT_TYPO_PENALTY_SCALE,
+        skip_positions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_typo_edges_with_scale(
+    database: &PinyinDatabase,
+    span_cache: &mut FifoCache<String, Vec<DictRow>>,
+    edit_cache: &mut EditWindowCache,
+    profile: &PersonalTypoProfile,
+    segments: &[String],
+    literal_best: &SentencePath,
+    autocorrect_types: u32,
+    penalty_scale: f64,
+    skip_positions: u64,
+) -> Vec<TypoEdge> {
+    let mut planned = plan_keys_skipping(
+        profile,
+        segments,
+        literal_best,
+        autocorrect_types,
+        skip_positions,
+    );
+    plan_tail_keys_skipping(
+        profile,
+        segments,
+        autocorrect_types,
+        skip_positions,
+        &mut planned,
+    );
+    plan_edit_keys_skipping(
+        segments,
+        literal_best,
+        autocorrect_types,
+        skip_positions,
         edit_cache,
         &mut planned,
     );
-    // 全拼的纠错整句只在扣掉罚分后胜过字面整句时才出现，按参考实现的原价（每处 20 到 24）几乎永远胜不过：合成的合法拼音打错集上找回不到一成。见 `QUANPIN_TYPO_PENALTY_SCALE`。
     for entry in &mut planned {
-        entry.penalty *= QUANPIN_TYPO_PENALTY_SCALE;
+        entry.penalty *= penalty_scale;
     }
     lookup_planned_edges(database, span_cache, &planned)
 }
 
 /// 全拼纠错边的罚分打这个折扣（双拼另有自己的计价，不受影响）。最早在合法拼音打错集（sentences-v1 和手写聊天集各删、换、调、重按一个字母，改完仍读得成合法音节的 1812 条）和同一批原句（466 条）上扫 1、0.75、0.5，0.5 时原句首选开始掉，定了 0.75；那时纠错句一胜过字面整句就交给重排器比较，打对的输入也会被改。座位改由引擎按胜过多少决定（`typo_lead_margin`、`TYPO_SECOND_SEAT_MARGIN`）、重排器提纠错句要另高出 `ordering::CORRECTION_RERANK_MARGIN` 以后，原句的安全由这几道门槛管，折扣只决定纠错句能不能生出来：加上字母级改法后，在那 1812 条上，0.75、0.5、0.35、0.25 时纠错句改回原读法的比例是 37.4%、42.6%、46.4%、48.2%；0.25 配上这几道门槛，convert_eval 端到端原句首选和 develop 持平（10396 条，0.858）。
 pub const QUANPIN_TYPO_PENALTY_SCALE: f64 = 0.25;
+/// Already-broken inputs rescued by `autocorrect_cut_kbest` have a much higher conditional probability of a second blind-typing slip; clean complete-pinyin inputs keep `QUANPIN_TYPO_PENALTY_SCALE`.
+pub const CORRECTED_INPUT_TYPO_PENALTY_SCALE: f64 = 0.125;
 /// 重复相邻字母的额外多键罚分（按 `QUANPIN_TYPO_PENALTY_SCALE` 折后 4.0，低于通用漏/多键的 6.0）。
 pub const REPEATED_INSERTION_COST: f64 = 16.0;
 
@@ -425,11 +488,33 @@ fn format_edit_span_key<'a>(
     std::str::from_utf8(&buf[..len]).ok()
 }
 
+fn position_skipped(skip_positions: u64, position: usize) -> bool {
+    position < u64::BITS as usize && (skip_positions & (1u64 << position)) != 0
+}
+
+fn window_overlaps_skipped(skip_positions: u64, start: usize, end: usize) -> bool {
+    if skip_positions == 0 {
+        return false;
+    }
+    (start..end).any(|position| position_skipped(skip_positions, position))
+}
+
 /// 规划字母级纠错键：相邻 1 到 3 个字面音节的字母上做一处编辑（调换相邻两个字母、换成邻键、删掉一个字母、补上一个字母），改完的字母能重新切成至多 3 个合法音节、又和字面音节不同时，就是一种改正读法，再向两边补字面音节凑成 2 到 3 个音节的词键（zi'a → xian'zai，heng'wo → hen'gao）。编辑只在窗口内部，窗口两端对齐字面音节的边界，所以边的 `start..end` 是它盖住的字面音节，读法来自词库行，纠错整句带的是改正后的读音。最优字面路径里单独成字的位置（弱位置）所在的窗口先排；同一处的改法按罚分从低到高排，超出 `EDIT_KEY_BUDGET` 的不查。这条边能不能出现在候选里，仍由纠错整句的解码决定。
 fn plan_edit_keys(
     segments: &[String],
     literal_best: &SentencePath,
     autocorrect_types: u32,
+    cache: &mut EditWindowCache,
+    planned: &mut Vec<PlannedKey>,
+) {
+    plan_edit_keys_skipping(segments, literal_best, autocorrect_types, 0, cache, planned);
+}
+
+fn plan_edit_keys_skipping(
+    segments: &[String],
+    literal_best: &SentencePath,
+    autocorrect_types: u32,
+    skip_positions: u64,
     cache: &mut EditWindowCache,
     planned: &mut Vec<PlannedKey>,
 ) {
@@ -463,6 +548,9 @@ fn plan_edit_keys(
         let mut length = prefix;
         let mut window_has_weak = false;
         for end in start + 1..=n.min(start + MAX_EDIT_WINDOW_SYLLABLES) {
+            if window_overlaps_skipped(skip_positions, start, end) {
+                break;
+            }
             window_has_weak |= weak.get(end - 1);
             let segment = segments[end - 1].as_bytes();
             let separator = usize::from(end > start + 1);
@@ -845,10 +933,21 @@ fn lookup_planned_edges(
 }
 
 /// Long fluent prefixes can exhaust `TYPO_KEY_BUDGET` on early two-syllable tiles before reaching a trailing typo (`wo'men'dou'zai'xue'xi'ren'gong'zhi'nen`), and four-syllable compounds (`人工智能`) span four columns. Reserve a small tail budget on the last two syllables so trailing phrase/compound corrections remain reachable regardless of sentence length.
+#[cfg(test)]
 fn plan_tail_keys(
     profile: &PersonalTypoProfile,
     segments: &[String],
     autocorrect_types: u32,
+    planned: &mut Vec<PlannedKey>,
+) {
+    plan_tail_keys_skipping(profile, segments, autocorrect_types, 0, planned);
+}
+
+fn plan_tail_keys_skipping(
+    profile: &PersonalTypoProfile,
+    segments: &[String],
+    autocorrect_types: u32,
+    skip_positions: u64,
     planned: &mut Vec<PlannedKey>,
 ) {
     let n = segments.len();
@@ -860,6 +959,9 @@ fn plan_tail_keys(
     let mut seen = SpanKeyDedupIndex::new();
     let mut variants = Vec::new();
     for position in (n.saturating_sub(2)..n).rev() {
+        if position_skipped(skip_positions, position) {
+            continue;
+        }
         let typed = &segments[position];
         let typos = syllable_typos(typed);
         if typos.is_empty() {
@@ -908,17 +1010,34 @@ fn plan_tail_keys(
 }
 
 /// 按弱位置优先规划并去重纠错跨度键，最多保留 `TYPO_KEY_BUDGET` 项。
+#[cfg(test)]
 fn plan_keys(
     profile: &PersonalTypoProfile,
     segments: &[String],
     literal_best: &SentencePath,
     autocorrect_types: u32,
 ) -> Vec<PlannedKey> {
+    plan_keys_skipping(profile, segments, literal_best, autocorrect_types, 0)
+}
+
+fn plan_keys_skipping(
+    profile: &PersonalTypoProfile,
+    segments: &[String],
+    literal_best: &SentencePath,
+    autocorrect_types: u32,
+    skip_positions: u64,
+) -> Vec<PlannedKey> {
     plan_keys_with(
         segments,
         literal_best,
         autocorrect_types,
-        |position| syllable_typos(&segments[position]),
+        |position| {
+            if position_skipped(skip_positions, position) {
+                &[]
+            } else {
+                syllable_typos(&segments[position])
+            }
+        },
         |position, typo| profile.accepted(&segments[position], &typo.syllable),
     )
 }
@@ -1771,8 +1890,10 @@ mod tests {
             .find(|(s, e, key, _)| (*s, *e, key.as_str()) == (0, 3, "wo'men"))
             .expect("wo'o'men should plan wo'men");
         assert_eq!(entry.3, REPEATED_INSERTION_COST);
-        assert!(REPEATED_INSERTION_COST < crate::pinyin::typos::TRANSPOSITION_COST);
-        assert!(REPEATED_INSERTION_COST < crate::pinyin::typos::MISSING_OR_EXTRA_COST);
+        const {
+            assert!(REPEATED_INSERTION_COST < crate::pinyin::typos::TRANSPOSITION_COST);
+            assert!(REPEATED_INSERTION_COST < crate::pinyin::typos::MISSING_OR_EXTRA_COST);
+        }
 
         let repeated_da = edited(&["da", "a", "jia"], ALL_TYPES);
         let da_entry = repeated_da

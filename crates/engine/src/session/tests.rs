@@ -16415,6 +16415,89 @@ fn read_only_overlay_filters_manual_rows_enforces_caps_and_skips_journal_when_js
     );
 }
 
+#[test]
+fn multi_omission_commits_all_keys_and_prefix_continuation_recalls_action() {
+    let temp = tempfile::tempdir().unwrap();
+    let dict_dir = temp.path().join("dict");
+    let user_dir = temp.path().join("user");
+    std::fs::create_dir_all(&dict_dir).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    let pinyin_db = dict_dir.join(assets::MAIN_DICTIONARY);
+    {
+        let conn = Connection::open(&pinyin_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             CREATE TABLE tbl_1_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_b VALUES('bang','b','帮',351423);
+             CREATE TABLE tbl_1_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_w VALUES('wo','w','我',26297004);
+             CREATE TABLE tbl_1_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_g VALUES('guan','g','关',230357);
+             CREATE TABLE tbl_1_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_y VALUES('yuan','y','原',300000);
+             CREATE TABLE tbl_1_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_q VALUES('quan','q','全',400000);
+             CREATE TABLE tbl_1_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_c VALUES('chang','ch','场',139557);
+             INSERT INTO tbl_1_c VALUES('chuang','ch','窗',50000);
+             CREATE TABLE tbl_2_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_b VALUES('bang''wo','bw','帮我',230092);
+             CREATE TABLE tbl_2_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_g VALUES('guan''chang','gch','官场',28483);
+             INSERT INTO tbl_2_g VALUES('guan''chuang','gch','关窗',4011);
+             CREATE TABLE tbl_2_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_y VALUES('yuan''chang','ych','原厂',60030);
+             INSERT INTO tbl_2_y VALUES('yuan''chuang','ych','原创',281603);
+             INSERT INTO tbl_2_y VALUES('yuan''chuang','ych','圆窗',4858);
+             CREATE TABLE tbl_2_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_q VALUES('quan''chang','qch','全场',143318);",
+        )
+        .unwrap();
+    }
+
+    let paths = RuntimePaths {
+        resources: dict_dir.clone(),
+        user_data: user_dir.clone(),
+        cache: user_dir,
+        dictionaries: dict_dir,
+    };
+    let mut options = SessionOptions::new(paths);
+    options.learning = false;
+    options.personal_context = false;
+    options.autocorrect_types = crate::autocorrect_type::TRANSPOSITION
+        | crate::autocorrect_type::NEIGHBOR
+        | crate::autocorrect_type::MISSING_OR_EXTRA;
+    let mut session = Session::new(options).unwrap();
+
+    type_text(&mut session, "bangwouanchang");
+    let committed = session.command(Command::CommitCandidate);
+    assert_eq!(committed.commit.as_deref(), Some("帮我关窗"));
+    assert!(session.snapshot().preedit.is_empty());
+
+    type_text(&mut session, "bangwouanchuang");
+    assert_eq!(
+        words(&session).first().map(String::as_str),
+        Some("帮我关窗")
+    );
+    let prefix_idx = words(&session)
+        .iter()
+        .position(|w| w == "帮我")
+        .expect("帮我 prefix candidate present");
+    let first_part = session.select(prefix_idx);
+    assert_eq!(first_part.commit.as_deref(), Some("帮我"));
+    assert_eq!(session.snapshot().editing_text, "uanchuang");
+    assert_eq!(
+        words(&session).first().map(String::as_str),
+        Some("关窗"),
+        "after selecting 帮我, remaining uanchuang must rank 关窗 first: {:?}",
+        words(&session)
+    );
+    let rest_part = session.command(Command::CommitCandidate);
+    assert_eq!(rest_part.commit.as_deref(), Some("关窗"));
+    assert!(session.snapshot().preedit.is_empty());
+}
+
 mod caret_suffix;
 mod grid_exact;
 mod grid_helpcode;

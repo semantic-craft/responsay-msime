@@ -376,8 +376,8 @@ pub(super) fn function_word_bonus(word: &str, span: &[String]) -> f64 {
     }
 }
 
-/// 书面百科二元表缺省的口语时间搭配（如「早上 + 九点 + 开会」）与「指代/动量 + 个 + 双字名物」（如「发个 + 位置」「这个 + 项目」），仅在静态二元未给出正加分时补齐口语转移强度。
-pub(super) fn colloquial_transition_bonus(
+/// 书面百科二元表缺省的口语搭配（时间、指代/动量 + 个 + 双字名物、请求助词 + 日常动宾动作），仅在静态二元未给出正加分时补齐口语转移强度。
+pub(crate) fn colloquial_transition_bonus(
     previous: &str,
     next: &str,
     effective_static: f64,
@@ -394,7 +394,261 @@ pub(super) fn colloquial_transition_bonus(
     if is_ge_determiner_or_verb(previous) && is_concrete_multi_char_noun(next) {
         return 2.5;
     }
+    if is_request_helper(previous) && is_spoken_request_action(next) {
+        return 7.5;
+    }
     0.0
+}
+
+pub(crate) fn colloquial_continuation_bonus(prefix: &str, next: &str) -> f64 {
+    const REQUEST_HELPERS: &[&str] = &[
+        "请帮我",
+        "别忘了",
+        "帮我们",
+        "帮我",
+        "帮他",
+        "帮她",
+        "帮忙",
+        "替我",
+        "给我",
+        "麻烦",
+        "顺便",
+        "顺手",
+        "记得",
+    ];
+    if REQUEST_HELPERS
+        .iter()
+        .any(|helper| prefix.ends_with(helper))
+        && is_spoken_request_action(next)
+    {
+        return 7.5;
+    }
+    0.0
+}
+
+fn is_request_helper(word: &str) -> bool {
+    matches!(
+        word,
+        "帮我"
+            | "帮他"
+            | "帮她"
+            | "帮我们"
+            | "帮忙"
+            | "替我"
+            | "给我"
+            | "请帮我"
+            | "麻烦"
+            | "顺便"
+            | "顺手"
+            | "记得"
+            | "别忘了"
+    )
+}
+
+fn is_spoken_request_action(word: &str) -> bool {
+    if matches!(
+        word,
+        "看看"
+            | "查查"
+            | "找找"
+            | "想想"
+            | "试试"
+            | "问问"
+            | "听听"
+            | "读读"
+            | "写写"
+            | "算算"
+            | "改改"
+            | "调调"
+            | "看下"
+            | "查下"
+            | "找下"
+            | "问下"
+            | "改下"
+            | "发下"
+            | "传下"
+            | "测下"
+            | "试下"
+            | "记下"
+            | "一下"
+            | "打开"
+            | "关闭"
+            | "关掉"
+            | "关上"
+            | "拉开"
+            | "拉上"
+            | "锁上"
+            | "插上"
+            | "拔掉"
+            | "拿来"
+            | "递给"
+            | "发送"
+            | "转发"
+            | "下载"
+            | "上传"
+            | "安装"
+            | "卸载"
+            | "保存"
+            | "导出"
+            | "打印"
+            | "复印"
+            | "扫描"
+            | "翻译"
+            | "总结"
+            | "整理"
+            | "清理"
+            | "收拾"
+            | "打扫"
+            | "检查"
+            | "核对"
+            | "确认"
+            | "修改"
+            | "调整"
+            | "预约"
+            | "取消"
+            | "预订"
+            | "联系"
+            | "通知"
+            | "转告"
+            | "提醒"
+            | "签收"
+            | "付款"
+            | "买单"
+            | "充值"
+            | "打包"
+            | "点菜"
+            | "叫车"
+            | "占座"
+            | "留意"
+            | "盯着"
+            | "看着"
+            | "拿着"
+            | "带着"
+            | "收着"
+            | "留着"
+            | "处理"
+            | "解决"
+            | "安排"
+            | "准备"
+            | "报销"
+            | "审批"
+            | "登记"
+            | "备注"
+    ) {
+        return true;
+    }
+    let mut chars = word.chars();
+    let (Some(verb), Some(object), None) = (chars.next(), chars.next(), chars.next()) else {
+        return false;
+    };
+    let is_operate_verb = matches!(
+        verb,
+        '开' | '关'
+            | '锁'
+            | '拉'
+            | '擦'
+            | '修'
+            | '洗'
+            | '换'
+            | '买'
+            | '拿'
+            | '带'
+            | '倒'
+            | '烧'
+            | '热'
+            | '寄'
+            | '取'
+            | '收'
+            | '发'
+            | '传'
+            | '查'
+            | '看'
+            | '改'
+            | '删'
+            | '存'
+            | '订'
+            | '退'
+            | '装'
+            | '卸'
+            | '点'
+            | '拍'
+            | '录'
+            | '充'
+            | '浇'
+            | '喂'
+            | '遛'
+            | '叠'
+            | '晒'
+            | '晾'
+            | '扫'
+            | '拖'
+            | '拔'
+            | '插'
+            | '按'
+            | '调'
+            | '接'
+    );
+    let is_everyday_object = matches!(
+        object,
+        '门' | '窗'
+            | '灯'
+            | '锁'
+            | '伞'
+            | '水'
+            | '饭'
+            | '菜'
+            | '茶'
+            | '衣'
+            | '鞋'
+            | '包'
+            | '车'
+            | '票'
+            | '房'
+            | '床'
+            | '桌'
+            | '椅'
+            | '被'
+            | '碗'
+            | '杯'
+            | '纸'
+            | '笔'
+            | '书'
+            | '信'
+            | '卡'
+            | '钱'
+            | '账'
+            | '单'
+            | '电'
+            | '网'
+            | '机'
+            | '屏'
+            | '键'
+            | '麦'
+            | '音'
+            | '照'
+            | '图'
+            | '片'
+            | '码'
+            | '号'
+            | '件'
+            | '档'
+            | '表'
+            | '库'
+            | '货'
+            | '药'
+            | '花'
+            | '草'
+            | '猫'
+            | '狗'
+            | '地'
+            | '火'
+            | '气'
+            | '暖'
+            | '冷'
+            | '风'
+            | '餐'
+    );
+    is_operate_verb && is_everyday_object
 }
 
 fn is_day_period(word: &str) -> bool {

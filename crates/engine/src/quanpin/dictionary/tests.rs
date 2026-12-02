@@ -2127,8 +2127,7 @@ fn read_only_row_cache_batch_tracks_overlay_generation_and_preserves_rows() {
         .insert("ni'hao", "你好", 10_000);
 
     let overlay = crate::dictionary::overlay::SharedUserOverlay::default();
-    let mut dictionary =
-        QuanpinDictionary::new_with_options(&fixture.paths, true, overlay.clone());
+    let mut dictionary = QuanpinDictionary::new_with_options(&fixture.paths, true, overlay.clone());
     assert_eq!(dictionary.database.data_version(), Some(0));
 
     let first = {
@@ -2150,6 +2149,139 @@ fn read_only_row_cache_batch_tracks_overlay_generation_and_preserves_rows() {
         batch.query("nihao", "ni'hao", NONE, NO_FUZZY)
     };
     assert_eq!(second.first().map(|item| item.word.as_str()), Some("妮好"));
+}
+
+#[test]
+fn multi_omission_blind_typing_recalls_equal_cost_cut_typo_and_protects_clean_inputs() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("bang", "帮", 351_423)
+        .insert("wo", "我", 26_297_004)
+        .insert("bang'wo", "帮我", 230_092)
+        .insert("guan", "关", 230_357)
+        .insert("quan", "全", 400_000)
+        .insert("yuan", "原", 300_000)
+        .insert("kuan", "宽", 80_000)
+        .insert("chang", "场", 139_557)
+        .insert("chuang", "窗", 50_000)
+        .insert("quan'chang", "全场", 143_318)
+        .insert("yuan'chang", "原厂", 60_030)
+        .insert("guan'chang", "官场", 28_483)
+        .insert("guan'chang", "灌肠", 5_253)
+        .insert("kuan'chang", "宽敞", 14_094)
+        .insert("yuan'chuang", "原创", 281_603)
+        .insert("guan'chuang", "关窗", 4_011)
+        .insert("ta", "他", 5_000_000)
+        .insert("de", "的", 20_000_000)
+        .insert("ta'de", "他的", 1_200_000)
+        .insert("dan", "蛋", 50_000)
+        .insert("dian", "点", 200_000)
+        .insert("yuan'dan", "元旦", 60_000)
+        .insert("quan'dan", "全蛋", 55_000)
+        .insert("guan'dan", "掼蛋", 20_000)
+        .insert("guan'dian", "观点", 1_500_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+
+    let general = dictionary.query("tadeuandan", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        general.first().map(|item| item.word.as_str()),
+        Some("他的观点"),
+        "equal-cost cut guan'dan must search typo edges to recall 他的观点: {:?}",
+        words(&general)
+    );
+    assert_eq!(general[0].corrected_from, "tadeuandan");
+
+    let double_omit = dictionary.query("bangwouanchang", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        double_omit.first().map(|item| item.word.as_str()),
+        Some("帮我关窗"),
+        "double omission bangwouanchang must recall 帮我关窗 at top-1: {:?}",
+        words(&double_omit)
+    );
+    assert_eq!(double_omit[0].corrected_from, "bangwouanchang");
+
+    let single_omit = dictionary.query("bangwouanchuang", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        single_omit.first().map(|item| item.word.as_str()),
+        Some("帮我关窗"),
+        "single omission bangwouanchuang must recall 帮我关窗 at top-1: {:?}",
+        words(&single_omit)
+    );
+
+    let clean_full = dictionary.query("bangwoguanchuang", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        clean_full.first().map(|item| item.word.as_str()),
+        Some("帮我关窗")
+    );
+    assert!(clean_full[0].corrected_from.is_empty());
+
+    let clean_guanchang = dictionary.query("guanchang", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        clean_guanchang.first().map(|item| item.word.as_str()),
+        Some("官场"),
+        "clean guanchang must never over-correct to 关窗: {:?}",
+        words(&clean_guanchang)
+    );
+
+    let clean_bangwo_guanchang = dictionary.query("bangwoguanchang", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        clean_bangwo_guanchang
+            .first()
+            .map(|item| item.word.as_str()),
+        Some("帮我官场"),
+        "clean bangwoguanchang must keep its literal reading at top-1: {:?}",
+        words(&clean_bangwo_guanchang)
+    );
+}
+
+#[test]
+fn already_corrected_primary_cut_secondary_typo_leads_without_clean_margin_regression() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("ming", "名", 694_895)
+        .insert("ming", "明", 63_444)
+        .insert("tan", "探", 50_000)
+        .insert("tian", "天", 800_000)
+        .insert("shang", "上", 1_000_000)
+        .insert("wu", "午", 200_000)
+        .insert("ming'tian", "明天", 294_280)
+        .insert("shang'wu", "上午", 300_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+    let rows = dictionary.query("mingtanshagnwu", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        rows.first().map(|item| item.word.as_str()),
+        Some("明天上午"),
+        "secondary typo on an already-corrected primary cut must lead: {:?}",
+        words(&rows)
+    );
+    assert_eq!(rows[0].corrected_from, "mingtanshagnwu");
+}
+
+#[test]
+fn autocorrect_kbest_retains_tenth_ranked_dropped_initial_target() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("wo", "我", 10_000_000)
+        .insert("yao", "要", 2_000_000)
+        .insert("mai", "买", 1_500_000)
+        .insert("wo'yao", "我要", 500_000)
+        .insert("ruan", "软", 80_000)
+        .insert("jian", "件", 90_000)
+        .insert("ruan'jian", "软件", 2_000_000)
+        .insert("guan'jian", "关键", 100_000)
+        .insert("yuan'jian", "原件", 80_000)
+        .insert("quan'jian", "全歼", 50_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+    let rows = dictionary.query("woyaomaiuanjian", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        rows.first().map(|item| item.word.as_str()),
+        Some("我要买软件"),
+        "ruan (#10 frequency rank for uan) must survive k-best cut budget: {:?}",
+        words(&rows)
+    );
 }
 
 #[path = "path_page_compaction_tests.rs"]

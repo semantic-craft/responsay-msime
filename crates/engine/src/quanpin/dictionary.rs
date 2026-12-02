@@ -70,8 +70,8 @@ use super::series::{
     LONGER_PHRASE_LIMIT, MAX_SYLLABLES_FOR_MULTIPLE_SEGMENTATIONS,
 };
 use super::typo_edges::{
-    collect_priced_quanpin_typo_edges, collect_typo_edges, priced_quanpin_variants,
-    quanpin_touch_leads_correction, quanpin_touch_leads_correction_within,
+    collect_corrected_cut_typo_edges, collect_priced_quanpin_typo_edges, collect_typo_edges,
+    priced_quanpin_variants, quanpin_touch_leads_correction, quanpin_touch_leads_correction_within,
     quanpin_touch_supports_correction, segments_align_with_raw, EditWindowCache, PricedQuanpinTypo,
     EDIT_WINDOW_CACHE_CAPACITY, QUANPIN_TYPO_PENALTY_SCALE, TYPO_ROWS_PER_KEY,
 };
@@ -107,7 +107,17 @@ const FUZZY_ROW_LIMIT: usize = 128;
 // k-best 纠错切分去掉主切分后最多 8 条，再加上完整音节图最多 32 条。
 const ALTERNATIVE_SEGMENTATION_SEEN_CAPACITY: usize =
     AUTOCORRECT_CUT_KBEST - 1 + SYLLABLE_GRAPH_PATH_LIMIT;
-const MAX_EQUAL_COST_CORRECTED_LATTICE_CUTS: usize = 8;
+const MAX_EQUAL_COST_CORRECTED_LATTICE_CUTS: usize = AUTOCORRECT_CUT_KBEST - 1;
+/// Only the top frequency-prior equal-cost cuts run a secondary lattice typo pass; rarer tail cuts still run literal lattice decoding.
+const MAX_EQUAL_COST_CORRECTED_TYPO_CUTS: usize = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SentenceTypoMode {
+    Disabled,
+    Clean,
+    CorrectedPrimary,
+    CorrectedAlternative(u64),
+}
 /// 纠错整句扣掉罚分后每处纠错比字面整句高出这么多，就坐第一条整句后面（第二位），不再排到整句块之后。胜过得更多的（`typo_lead_margin`，50）坐首位。整句块有好几条读法，块后的纠错句在手机候选栏上常常看不到：xianziawodayoduanhua 的「现在我打一段话」高出字面整句很多，却排在三条不成句的读法后面。罚分折扣 0.25（`QUANPIN_TYPO_PENALTY_SCALE`）下，10396 条原句里出纠错整句的 702 条、每处高出的中位数 4.4，超过 20 的 38 条，其中字面整句本来就是原句的只有 2 条（坐第二位不动首选，只把第二条字面读法往后挪一格）；1812 条合法拼音打错集里超过 20 的 503 条。
 pub const TYPO_SECOND_SEAT_MARGIN: f64 = 20.0;
 const QUANPIN_TOUCH_LEAD_MARGIN: f64 = 12.0 * QUANPIN_TYPO_PENALTY_SCALE;
@@ -1231,7 +1241,13 @@ impl QuanpinDictionary {
         let mut result;
         if resolution.corrected_input {
             // The corrected reading is the primary key, so selection and weight updates land on the right rows; the literal reading stays behind it as a fallback tail.
-            result = self.query_series(raw, primary_segmentation, &resolution.corrected);
+            result = self.query_series_with_mode(
+                raw,
+                primary_segmentation,
+                &resolution.corrected,
+                SentenceTypoMode::CorrectedPrimary,
+                None,
+            );
             let literal = if segmentation.is_empty() {
                 let literal_segmentation = join_segments(&segments);
                 self.query_series(raw, &literal_segmentation, &segments)
@@ -1283,7 +1299,12 @@ impl QuanpinDictionary {
             // 全辅音输入是简拼：字面简拼读满全部按键的多字词条排到纠错读法前面，打头的纠错候选最多退到首页最后一个座位，首位永远不让给它（#9903）。
             lead_literal_abbreviation_phrases(&mut result, raw, self.abbreviation_kept_seat());
         } else {
-            result = self.query_series(raw, primary_segmentation, &segments);
+            let mode = if reading_differs_beyond_umlaut_alias(raw, primary_segmentation) {
+                SentenceTypoMode::CorrectedPrimary
+            } else {
+                SentenceTypoMode::Clean
+            };
+            result = self.query_series_with_mode(raw, primary_segmentation, &segments, mode, None);
             if !alternatives.is_empty() {
                 result = self.merge_alternatives(
                     raw,
@@ -1663,15 +1684,26 @@ impl QuanpinDictionary {
             equal_cost_segs.push(seg.as_str());
         }
 
+        let typo_enabled = self.current_autocorrect_types & TYPO_EDGE_TYPES != 0
+            && primary_segments.len() >= 3
+            && !raw.contains('\'');
         let mut extra_sentences: Vec<WordItem> = Vec::new();
-        for (cut, seg) in &eligible_cuts {
+        for (cut_index, (cut, seg)) in eligible_cuts.iter().enumerate() {
             let mut decoded_rows = Vec::new();
-            self.merge_sentences_with_typos(&mut decoded_rows, raw, seg, cut, false);
+            let mode = if typo_enabled && cut_index < MAX_EQUAL_COST_CORRECTED_TYPO_CUTS {
+                let mut skip_mask = 0u64;
+                for (index, (primary, alt)) in primary_segments.iter().zip(*cut).enumerate() {
+                    if index < u64::BITS as usize && primary != alt {
+                        skip_mask |= 1u64 << index;
+                    }
+                }
+                SentenceTypoMode::CorrectedAlternative(skip_mask)
+            } else {
+                SentenceTypoMode::Disabled
+            };
+            self.merge_sentences_with_mode(&mut decoded_rows, raw, seg, cut, mode);
             for row in decoded_rows {
-                if row.source == CandidateSource::Generated
-                    && row.sentence_association
-                    && row.corrected_from.is_empty()
-                {
+                if row.source == CandidateSource::Generated && row.sentence_association {
                     extra_sentences.push(row);
                 }
             }
@@ -1680,7 +1712,7 @@ impl QuanpinDictionary {
             return;
         }
 
-        let is_equal_cost_seg = |seg: &str| equal_cost_segs.iter().any(|&s| s == seg);
+        let is_equal_cost_seg = |seg: &str| equal_cost_segs.contains(&seg);
         let dict_prefix_end = result
             .iter()
             .take_while(|item| {
@@ -1696,7 +1728,6 @@ impl QuanpinDictionary {
         for item in result.drain(dict_prefix_end..) {
             if item.source == CandidateSource::Generated
                 && item.sentence_association
-                && item.corrected_from.is_empty()
                 && is_equal_cost_seg(&item.pinyin)
             {
                 sentences.push(item);
@@ -1830,6 +1861,22 @@ impl QuanpinDictionary {
         segmentation: &str,
         segments: &[String],
         include_typos: bool,
+        queried_prefixes: Option<&mut HashMap<String, usize>>,
+    ) -> Vec<WordItem> {
+        let mode = if include_typos {
+            SentenceTypoMode::Clean
+        } else {
+            SentenceTypoMode::Disabled
+        };
+        self.query_series_with_mode(raw, segmentation, segments, mode, queried_prefixes)
+    }
+
+    fn query_series_with_mode(
+        &mut self,
+        raw: &str,
+        segmentation: &str,
+        segments: &[String],
+        typo_mode: SentenceTypoMode,
         mut queried_prefixes: Option<&mut HashMap<String, usize>>,
     ) -> Vec<WordItem> {
         if segments.is_empty() {
@@ -1892,11 +1939,7 @@ impl QuanpinDictionary {
         }
 
         if segments.len() >= 2 && Self::lattice_accepts_incomplete_segments(segments) {
-            if include_typos {
-                self.merge_sentences(&mut result, raw, segmentation, segments);
-            } else {
-                self.merge_sentences_with_typos(&mut result, raw, segmentation, segments, false);
-            }
+            self.merge_sentences_with_mode(&mut result, raw, segmentation, segments, typo_mode);
         }
 
         // 跳过的重复行仍计入原路径的稀疏门槛，不能因此额外触发读音回退。
@@ -1949,6 +1992,7 @@ impl QuanpinDictionary {
     }
 
     /// The lattice sentence block and the typo sentence (QD:644-721, overlays.md §1.6.2). Both rank below a dictionary row that already answers the whole key, which is what `whole_sentence_insert_position` computes; inserting at index 0 once turned 百依百顺 into 白一百顺 and 颁布实施 into 版不是是.
+    #[cfg(test)]
     fn merge_sentences(
         &mut self,
         result: &mut Vec<WordItem>,
@@ -1956,9 +2000,16 @@ impl QuanpinDictionary {
         segmentation: &str,
         segments: &[String],
     ) {
-        self.merge_sentences_with_typos(result, raw, segmentation, segments, true);
+        self.merge_sentences_with_mode(
+            result,
+            raw,
+            segmentation,
+            segments,
+            SentenceTypoMode::Clean,
+        );
     }
 
+    #[cfg(test)]
     fn merge_sentences_with_typos(
         &mut self,
         result: &mut Vec<WordItem>,
@@ -1966,6 +2017,22 @@ impl QuanpinDictionary {
         segmentation: &str,
         segments: &[String],
         include_typos: bool,
+    ) {
+        let mode = if include_typos {
+            SentenceTypoMode::Clean
+        } else {
+            SentenceTypoMode::Disabled
+        };
+        self.merge_sentences_with_mode(result, raw, segmentation, segments, mode);
+    }
+
+    fn merge_sentences_with_mode(
+        &mut self,
+        result: &mut Vec<WordItem>,
+        raw: &str,
+        segmentation: &str,
+        segments: &[String],
+        typo_mode: SentenceTypoMode,
     ) {
         let association = self.sentence_association.clone();
         let has_collocation =
@@ -2024,19 +2091,22 @@ impl QuanpinDictionary {
             segmentation
         };
         let types = self.current_autocorrect_types;
-        let typo_eligible = include_typos && types & TYPO_EDGE_TYPES != 0 && !raw.contains('\'');
+        let typo_eligible = typo_mode != SentenceTypoMode::Disabled
+            && types & TYPO_EDGE_TYPES != 0
+            && !raw.contains('\'');
         let tuning = self.touch_tuning;
         let lead_allowed = self.lead_allowed;
-        let touched_slice = if typo_eligible && segments.len() >= 3 {
-            touch_slice(&self.key_touches, &self.touch_input, raw)
-                .filter(|touches| {
-                    touches.iter().any(Option::is_some)
-                        && segments_align_with_raw(raw, segments, touches)
-                })
-                .zip(self.key_geometry.as_deref())
-        } else {
-            None
-        };
+        let touched_slice =
+            if typo_eligible && typo_mode == SentenceTypoMode::Clean && segments.len() >= 3 {
+                touch_slice(&self.key_touches, &self.touch_input, raw)
+                    .filter(|touches| {
+                        touches.iter().any(Option::is_some)
+                            && segments_align_with_raw(raw, segments, touches)
+                    })
+                    .zip(self.key_geometry.as_deref())
+            } else {
+                None
+            };
         let touch_sig = if touched_slice.is_some() {
             self.touch_signature(raw)
         } else {
@@ -2065,15 +2135,39 @@ impl QuanpinDictionary {
                     types,
                 )
             } else {
-                collect_typo_edges(
-                    database,
-                    span_cache,
-                    edit_cache,
-                    profile,
-                    segments,
-                    literal_best,
-                    types,
-                )
+                match typo_mode {
+                    SentenceTypoMode::CorrectedPrimary => collect_corrected_cut_typo_edges(
+                        database,
+                        span_cache,
+                        edit_cache,
+                        profile,
+                        segments,
+                        literal_best,
+                        types,
+                        0,
+                    ),
+                    SentenceTypoMode::CorrectedAlternative(skip_mask) => {
+                        collect_corrected_cut_typo_edges(
+                            database,
+                            span_cache,
+                            edit_cache,
+                            profile,
+                            segments,
+                            literal_best,
+                            types,
+                            skip_mask,
+                        )
+                    }
+                    SentenceTypoMode::Clean | SentenceTypoMode::Disabled => collect_typo_edges(
+                        database,
+                        span_cache,
+                        edit_cache,
+                        profile,
+                        segments,
+                        literal_best,
+                        types,
+                    ),
+                }
             }
         };
         let typo_source: Option<&mut TypoEdgeSource<'_>> = if typo_eligible {
@@ -2084,10 +2178,15 @@ impl QuanpinDictionary {
         // 模型已按需重载，此刻的版本就是这次解码用的版本。
         let personal_version = personal.version();
         let decode_types = if typo_eligible { types } else { 0 };
+        let cache_mode = if typo_eligible {
+            typo_mode
+        } else {
+            SentenceTypoMode::Disabled
+        };
         let decode_key = sentence_decode_key_with_touch(
             segments,
             decode_types,
-            typo_eligible,
+            cache_mode,
             options.opens_sentence,
             options.beam_model.map(|model| model.context),
             if typo_eligible {
@@ -2234,9 +2333,13 @@ impl QuanpinDictionary {
             && result.first().is_some_and(|literal| {
                 quanpin_neighbor_slip_leads(&self.database, segments, literal, &typo, touch_backed)
             });
+        let corrected_cut_leads = matches!(
+            typo_mode,
+            SentenceTypoMode::CorrectedPrimary | SentenceTypoMode::CorrectedAlternative(_)
+        );
         if confident || neighbor_slip_leads {
             at = 0;
-        } else if !typo.leads(options.typo_lead_margin) {
+        } else if !corrected_cut_leads && !typo.leads(options.typo_lead_margin) {
             if (typo.leads(TYPO_SECOND_SEAT_MARGIN) || touch_supported)
                 && result.get(at).is_some_and(|item| item.sentence_association)
             {
@@ -2880,7 +2983,7 @@ fn warm_lattice_span_cache(
 fn sentence_decode_key_with_touch(
     segments: &[String],
     types: u32,
-    typo_eligible: bool,
+    typo_mode: SentenceTypoMode,
     opens_sentence: bool,
     model_context: Option<&str>,
     touch_sig: Option<&str>,
@@ -2891,7 +2994,7 @@ fn sentence_decode_key_with_touch(
             .iter()
             .map(|segment| segment.len() + 1)
             .sum::<usize>()
-            + 12
+            + 20
             + touch_extra,
     );
     for (index, segment) in segments.iter().enumerate() {
@@ -2902,7 +3005,15 @@ fn sentence_decode_key_with_touch(
     }
     key.push('\u{1f}');
     key.push_str(&types.to_string());
-    key.push(if typo_eligible { 't' } else { '-' });
+    match typo_mode {
+        SentenceTypoMode::Disabled => key.push('-'),
+        SentenceTypoMode::Clean => key.push('t'),
+        SentenceTypoMode::CorrectedPrimary => key.push('p'),
+        SentenceTypoMode::CorrectedAlternative(skip_mask) => {
+            use std::fmt::Write;
+            let _ = write!(&mut key, "a{skip_mask:x}");
+        }
+    }
     key.push(if opens_sentence { 's' } else { '-' });
     // 挂着整句打分器时，解出来的整句随上文而变。
     if let Some(context) = model_context {
@@ -3316,6 +3427,20 @@ fn is_literal_segmentation(raw: &str, segments: &[String]) -> bool {
             .iter()
             .flat_map(|segment| segment.bytes())
             .eq(raw.bytes())
+}
+
+/// 切分在忽略隔音符和 `u`/`v` 别名后仍与原始字母不同，说明 `CutMode::Correction` 已经修过一处错键。
+fn reading_differs_beyond_umlaut_alias(raw: &str, segmentation: &str) -> bool {
+    let fold = |byte: u8| match byte.to_ascii_lowercase() {
+        b'v' => b'u',
+        other => other,
+    };
+    !raw.contains('\'')
+        && !raw
+            .bytes()
+            .filter(|&byte| byte != b'\'')
+            .map(fold)
+            .eq(segmentation.bytes().filter(|&byte| byte != b'\'').map(fold))
 }
 
 /// Letters of a row's matched code, what the fuzzy merge sorts by.
