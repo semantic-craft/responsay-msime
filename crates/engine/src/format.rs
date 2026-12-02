@@ -102,6 +102,58 @@ fn is_environmental(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqliteFailure(failure, _) if failure.code != rusqlite::ErrorCode::Unknown)
 }
 
+/// 离线只读词库 v1；所有整数均为小端，节起点按 8 字节对齐。
+/// 64 字节头：magic[4], version:u32, file_len:u64, section_count:u32,
+/// payload_crc32:u32, content_id:SHA256[32], reserved[8]。
+/// payload 从 64 开始，先放 section_count 个 (offset:u64, len:u64)，再放各节；
+/// CRC32/IEEE 与 content_id 均覆盖整个 payload（含节表和零填充）。
+pub mod mmap {
+    pub const PINYIN_MAGIC: &[u8; 4] = b"MSQP";
+    pub const ENGLISH_MAGIC: &[u8; 4] = b"MSEN";
+    /// v1 是键盘只读热路径契约：MSQP 覆盖全拼主表、单字反查、简拼、top-24 的 3/2/1 字续词与元数据，
+    /// 不含桌面导入用的多字 exact_hanzi_pinyin；MSEN 仅覆盖 english_words，
+    /// 不含桌面释义表 en_zh_glosses / zh_en_glosses。
+    pub const VERSION: u32 = 1;
+    pub const HEADER_SIZE: usize = 64;
+    pub const SECTION_SIZE: usize = 16;
+    pub const ALIGNMENT: usize = 8;
+    pub const BUCKET_COUNT: usize = 8 * 26;
+    pub const KEY_ENTRY_SIZE: usize = 12;
+    pub const POSTING_SIZE: usize = 8;
+    pub const ASSOC_LIMIT: usize = 24;
+    /// 英文节：65536 个 (start:u32,end:u32) 两字节桶、word_pool、display_pool、records。
+    /// records 为 (word:u32,display:u32,weight:u64)；字符串为 offset<<8|len，len<=127。
+    /// display 低字节的 0x80 表示借用 word_pool，同词面不重复存储。
+    pub const ENGLISH_SECTIONS: [&str; 4] = ["buckets", "word_utf8", "display_utf8", "records"];
+    pub const ENGLISH_ENTRY_SIZE: usize = 16;
+    /// 元数据：排除表条数:u32，逐条 (字节数:u32, exempt:u32, UTF-8)，
+    /// 然后快句条数:u32，逐条 (key字节数:u32, value字节数:u32, weight:u32, key, value)。
+    /// 桶目录为 208 个 (start_key:u32,end_key:u32)；KeyEntry 为 (key_off,post_start,max_weight)，末尾哨兵。
+    /// posting 为 (val_off<<8 | val_len<<1 | all_han, weight)，值池按首次出现顺序去重。
+    /// reverse 为 (char:u32,start:u32) 加哨兵，对应引用为 (key_idx:u32,posting_idx:u32)。
+    /// jp 目录为 (pool_off:u32,ref_start:u32) 加哨兵；jp 字节串首字节为 0..7 桶号，引用为 posting_idx:u32。
+    /// prefix 目录为 (value_off<<8|chars<<4|byte_len:u32,ref_start:u32) 加 (0,total_refs) 哨兵；
+    /// 直接借用值池的前缀切片，chars 为 1..3，byte_len 为 1..12；assoc 引用为 key_cut<<24|posting_idx_24。
+    /// value_cut 等于 prefix.byte_len，字符数已在 prefix 中固定，续词直接切原词与原键。
+    /// 首字目录为 (char:u32,start_prefix:u32,end_prefix:u32)。长度由相邻哨兵相减获得。
+    pub const PINYIN_SECTIONS: [&str; 14] = [
+        "metadata",
+        "buckets",
+        "key_utf8",
+        "keys",
+        "postings",
+        "value_utf8",
+        "reverse",
+        "reverse_refs",
+        "jp_utf8",
+        "jp",
+        "jp_refs",
+        "prefixes",
+        "continuations",
+        "first_chars",
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
