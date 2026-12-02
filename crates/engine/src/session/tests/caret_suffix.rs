@@ -49,6 +49,98 @@ fn typed_alone(fixture: &Fixture, text: &str) -> Vec<String> {
     shown(&session)
 }
 
+fn collocation_model(fixture: &Fixture) -> PathBuf {
+    let path = fixture.path().join("empty.gram");
+    let mut bytes = [0u8; 48];
+    bytes[..14].copy_from_slice(b"Rime::Grammar/");
+    bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+    bytes[40..44].copy_from_slice(&4i32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn collocation_prefix_activates_caret_suffix_and_commits_the_whole_sentence() {
+    let fixture = Fixture::new(SUFFIX_FIXTURE);
+    let model = collocation_model(&fixture);
+    let mut session = fixture.session_with(|options| {
+        options.caret_edit_suffix = true;
+        options.sentence_association.collocation_model = model;
+        options.sentence_association.collocation_rerank = true;
+        options
+            .sentence_association
+            .collocation_grammar
+            .non_collocation_penalty = 0.0;
+    });
+    type_text(&mut session, "wohaoxian");
+    assert_eq!(
+        session.snapshot().candidates[0].source,
+        CandidateSource::Collocation
+    );
+    type_text(&mut session, "chihuoguo");
+    session.set_caret(Some(AFTER_XIAN));
+
+    let snapshot = session.snapshot();
+    assert!(snapshot.caret_edit_suffix);
+    assert_eq!(snapshot.caret_edit_prefix, "我好现");
+    assert_eq!(
+        session.input.caret_edit.prefix_row.as_ref().unwrap().source,
+        CandidateSource::Collocation
+    );
+    assert_eq!(
+        session.command(Command::CommitCandidate).commit.as_deref(),
+        Some("我好现吃火锅")
+    );
+    assert!(session.snapshot().editing_text.is_empty());
+}
+
+#[test]
+fn collocation_typo_commit_records_accepted_correction_only_with_learning() {
+    let fixture_sql = "CREATE TABLE tbl_1_m(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+INSERT INTO tbl_1_m VALUES('mei','m','没',1000);\
+CREATE TABLE tbl_1_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+INSERT INTO tbl_1_g VALUES('gan','g','干',1000),('guan','g','关',500);\
+CREATE TABLE tbl_1_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+INSERT INTO tbl_1_x VALUES('xi','x','系',1000);\
+CREATE TABLE tbl_2_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+INSERT INTO tbl_2_g VALUES('guan''xi','gx','关系',100000);\
+CREATE TABLE tbl_3_m(key TEXT,jp TEXT,value TEXT,weight INTEGER);";
+    for learning in [true, false] {
+        let fixture = Fixture::new(fixture_sql);
+        let mut session = fixture.session_with(|options| {
+            options.learning = learning;
+            options.autocorrect_types = crate::autocorrect_type::TRANSPOSITION
+                | crate::autocorrect_type::NEIGHBOR
+                | crate::autocorrect_type::MISSING_OR_EXTRA;
+        });
+        type_text(&mut session, "meiganxi");
+        let index = index_of(&session, "没关系");
+        session.input.mixed_candidates[index].source = CandidateSource::Collocation;
+        let row = &session.snapshot().candidates[index];
+        assert_eq!(row.source, CandidateSource::Collocation);
+        assert!(row.sentence_association && !row.corrected_from.is_empty());
+        assert_eq!(row.canonical_pinyin, "mei'guan'xi");
+        let result = session.select(index);
+        assert_eq!(result.commit.as_deref(), Some("没关系"));
+        assert_eq!(result.diagnostic, None);
+        assert_eq!(
+            session.input.typo_profile.accepted("gan", "guan"),
+            i32::from(learning)
+        );
+        if learning {
+            let accepted: i32 = Connection::open(fixture.journal())
+                .unwrap()
+                .query_row(
+                    "SELECT accepted FROM pinyin_typo_counts WHERE typed='gan' AND intended='guan'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(accepted, 1);
+        }
+    }
+}
+
 #[test]
 fn the_prefix_is_fixed_and_the_first_candidate_is_the_whole_sentence() {
     let fixture = Fixture::new(SUFFIX_FIXTURE);
