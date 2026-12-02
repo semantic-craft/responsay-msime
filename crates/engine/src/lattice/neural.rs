@@ -109,6 +109,9 @@ pub(super) fn rerank_order_into(
     }
     let mut combined = [0.0; MAX_RERANK_PATHS];
     for index in 0..scored {
+        if crate::session::cancellation::cancelled() {
+            return None;
+        }
         let statik = static_nats[index];
         combined[index] = statik + RERANK_LAMBDA * (neural[index] - statik);
         order[index] = index;
@@ -171,6 +174,9 @@ impl NeuralReranker {
         let scored = paths.len().min(MAX_RERANK_PATHS);
         let mut texts = [""; MAX_RERANK_PATHS];
         for (text, path) in texts[..scored].iter_mut().zip(&paths[..scored]) {
+            if crate::session::cancellation::cancelled() {
+                return None;
+            }
             *text = path.sentence.as_str();
         }
         let means = self.reranker.log_probabilities(
@@ -184,6 +190,9 @@ impl NeuralReranker {
         let mut neural = [0.0; MAX_RERANK_PATHS];
         let mut statik = [0.0; MAX_RERANK_PATHS];
         for index in 0..scored {
+            if crate::session::cancellation::cancelled() {
+                return None;
+            }
             neural[index] = f64::from(means[index]) * texts[index].chars().count() as f64;
             statik[index] = paths[index].log_prob;
         }

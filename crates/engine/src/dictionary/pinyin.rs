@@ -1,8 +1,9 @@
 //! The pinyin tables `tbl_<n>_<initial>` (quanpin.md §9). A missing file or a missing table is an empty answer, never an error: `i`, `u` and `v` name tables that do not exist, and the reference treated a failed prepare as no rows.
 
+use super::pinyin_mmap::MmapPinyinStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{params_from_iter, Connection, OpenFlags, Row};
@@ -40,8 +41,6 @@ const DICTIONARY_MMAP_SIZE: i64 = 128 * 1024 * 1024;
 
 // 错误纠正一次最多提交 96 个键；短批次用线性扫描可以省掉临时哈希表分配。
 const SMALL_QUERY_KEY_BATCH: usize = 64;
-
-// 普通九宫格简拼最多取 64 行，小页先放栈上，较大扫描继续使用原堆页预算。
 const INLINE_JIANPIN_ROWS: usize = 64;
 
 const CHARACTER_READINGS_CACHE_CAPACITY: usize = 1024;
@@ -54,6 +53,7 @@ type CharacterReadings = (Option<i64>, HashMap<char, Vec<String>>);
 
 pub struct PinyinDatabase {
     connection: Option<Connection>,
+    pub(crate) mmap: Option<Arc<MmapPinyinStore>>,
     read_only: bool,
     data_version: Option<i64>,
     overlay: SharedUserOverlay,
@@ -78,13 +78,19 @@ impl PinyinDatabase {
 
     pub fn open_with_options(path: &Path, read_only: bool, overlay: SharedUserOverlay) -> Self {
         let overlay_generation = overlay.generation();
-        let connection = if read_only {
+        let mmap = read_only
+            .then(|| MmapPinyinStore::shared(&path.with_extension("mmap")))
+            .flatten();
+        let connection = if mmap.is_some() {
+            None
+        } else if read_only {
             open_read_only_connection(path)
         } else {
             open_connection(path)
         };
         let mut database = Self {
             connection,
+            mmap,
             read_only,
             data_version: None,
             overlay,
@@ -97,11 +103,14 @@ impl PinyinDatabase {
     }
 
     pub fn is_open(&self) -> bool {
-        self.connection.is_some() || self.overlay.has_pinyin()
+        self.mmap.is_some() || self.connection.is_some() || self.overlay.has_pinyin()
     }
 
     /// 这个词库的粗俗词表：带 `sentence_excluded` 表时用它，否则（没打开、旧词库没有这张表、表读不出来）用编进引擎的表，见 `lattice::offensive`。
     pub(crate) fn offensive_words(&self) -> crate::lattice::offensive::OffensiveWords {
+        if let Some(mmap) = &self.mmap {
+            return mmap.offensive.clone();
+        }
         self.connection
             .as_ref()
             .map(crate::lattice::offensive::OffensiveWords::from_database)
@@ -217,23 +226,19 @@ impl PinyinDatabase {
             return Vec::new();
         }
         let upper_bound = key_prefix_upper_bound(prefix);
-        if self.overlay.has_pinyin() {
-            if let Some(table) = quanpin_table(1, first) {
-                let guard = self.overlay.read();
-                if let Some(table_overlay) = guard.pinyin.get(&table) {
-                    let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
-                    let sql = initial_sql(first, sql_limit(fetch_limit));
-                    let base =
-                        self.rows(&sql, [prefix, upper_bound.as_str()], query_capacity(limit));
-                    return merge_pinyin_overlay_rows(base, table_overlay, limit, |row| {
-                        row.key.as_str() >= prefix && row.key.as_str() < upper_bound.as_str()
-                    });
-                }
-            }
+        if self.mmap.is_none() && !self.overlay.has_pinyin() {
+            return self.rows(
+                &initial_sql(first, sql_limit(limit)),
+                [prefix, upper_bound.as_str()],
+                query_capacity(limit),
+            );
         }
-        let sql = initial_sql(first, sql_limit(limit));
-        // The upper bound is written out here in the reference too (QQ:1083).
-        self.rows(&sql, [prefix, upper_bound.as_str()], query_capacity(limit))
+        self.range_table_rows(
+            &quanpin_table(1, first).expect("合法声母"),
+            prefix,
+            &upper_bound,
+            limit,
+        )
     }
 
     /// 完整音节续接（QQ:1305-1343）：按追加音节数查编号表，溢出桶只查一次；按词值去重、权重排序，最多返回 `limit` 行。
@@ -259,39 +264,11 @@ impl PinyinDatabase {
         let upper_bound = key_prefix_upper_bound(&prefix);
         let initial = segments[0].as_bytes()[0];
         let mut rows = Vec::new();
-        let has_overlay = self.overlay.has_pinyin();
         for extra in 1..=pages {
             let Some(table) = quanpin_table(segments.len() + extra, initial) else {
                 continue;
             };
-            let page = if has_overlay {
-                let guard = self.overlay.read();
-                if let Some(table_overlay) = guard.pinyin.get(&table) {
-                    let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
-                    let base = self.rows(
-                        &range_sql(&table, sql_limit(fetch_limit)),
-                        [prefix.as_str(), upper_bound.as_str()],
-                        query_capacity(limit),
-                    );
-                    merge_pinyin_overlay_rows(base, table_overlay, limit, |row| {
-                        row.key.as_str() >= prefix.as_str()
-                            && row.key.as_str() < upper_bound.as_str()
-                    })
-                } else {
-                    drop(guard);
-                    self.rows(
-                        &range_sql(&table, sql_limit(limit)),
-                        [prefix.as_str(), upper_bound.as_str()],
-                        query_capacity(limit),
-                    )
-                }
-            } else {
-                self.rows(
-                    &range_sql(&table, sql_limit(limit)),
-                    [prefix.as_str(), upper_bound.as_str()],
-                    query_capacity(limit),
-                )
-            };
+            let page = self.range_table_rows(&table, &prefix, &upper_bound, limit);
             if !page.is_empty() {
                 if rows.is_empty() && page.len() == limit {
                     // 首个非空页直接接管，避免再分配并搬移一份相同的行存储。
@@ -299,9 +276,8 @@ impl PinyinDatabase {
                     continue;
                 }
                 // 短页只按实际行数预留，满页才按剩余页的上限一次性预留。
-                let remaining_pages = pages - extra + 1;
                 let planned = if page.len() == limit {
-                    remaining_pages.saturating_mul(limit)
+                    (pages - extra + 1).saturating_mul(limit)
                 } else {
                     page.len()
                 };
@@ -309,9 +285,7 @@ impl PinyinDatabase {
                     .len()
                     .saturating_add(planned)
                     .saturating_sub(rows.capacity());
-                if required != 0 {
-                    rows.reserve_exact(required);
-                }
+                rows.reserve_exact(required);
             }
             rows.extend(page);
         }
@@ -389,7 +363,8 @@ impl PinyinDatabase {
                 let key: Vec<String> = row.key.split('\'').map(str::to_owned).collect();
                 if key.len() != row.value.chars().count()
                     || !has_only_complete_pinyin_segments(&key)
-                    || !self.next_word_exists(&row.key, &row.value, overlay)
+                    || (self.mmap.is_none()
+                        && !self.next_word_exists(&row.key, &row.value, overlay))
                     || result.iter().any(|word| word.value == row.value)
                 {
                     continue;
@@ -420,6 +395,7 @@ impl PinyinDatabase {
             cache.1.clear();
         }
         let base = cache.1.entry(first).or_insert_with(|| {
+            if let Some(mmap)=&self.mmap {return mmap.readings(first).into_iter().filter(|r|is_intact(&r.key)).map(|r|r.key).collect();}
             let mut keys = Vec::new();
             for initial in SHIPPED_INITIALS.bytes() {
                 let Some(table) = quanpin_table(1, initial) else { continue; };
@@ -462,6 +438,12 @@ impl PinyinDatabase {
                 return true;
             }
         }
+        if let Some(mmap) = &self.mmap {
+            return mmap
+                .range(&table, key, &format!("{key}\0"))
+                .iter()
+                .any(|r| r.value == value);
+        }
         let sql = format!("SELECT 1 FROM \"{table}\" WHERE key=?1 AND value=?2 LIMIT 1");
         self.connection
             .as_ref()
@@ -484,6 +466,50 @@ impl PinyinDatabase {
         let initial = segments[0].as_bytes()[0];
         let mut result = Vec::new();
         let char_count = word.chars().count() as i64;
+        if let Some(mmap) = &self.mmap {
+            let mut rows: Vec<_> = mmap
+                .continuations(word, pinyin)
+                .into_iter()
+                .filter_map(|(mut r, cut)| {
+                    let table = word_key_table(&r.key)?.0;
+                    if overlay.and_then(|o| o.pinyin.get(&table)).is_some_and(|o| {
+                        o.is_deleted(&r.key, &r.value) || o.has_upsert(&r.key, &r.value)
+                    }) {
+                        return None;
+                    }
+                    r.key = r.key[cut..].to_owned();
+                    r.value = r.value[word.len()..].to_owned();
+                    Some(r)
+                })
+                .collect();
+            for r in overlay
+                .into_iter()
+                .flat_map(|data| data.pinyin.values())
+                .flat_map(|table| &table.upserts)
+            {
+                if r.key.starts_with(&prefix)
+                    && r.value.starts_with(word)
+                    && r.value.len() > word.len()
+                {
+                    rows.retain(|base| base.value != r.value[word.len()..]);
+                    let cut = r
+                        .key
+                        .match_indices(char::from(39))
+                        .nth(word.chars().count() - 1)
+                        .map_or(r.key.len(), |(i, _)| i + 1);
+                    rows.push(DictRow {
+                        key: r.key[cut..].to_owned(),
+                        value: r.value[word.len()..].to_owned(),
+                        weight: r.weight,
+                    });
+                }
+            }
+            rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
+            deduplicate_by_value(&mut rows);
+            rows.truncate(limit);
+            return rows;
+        }
+
         // 编号表之后只有一个溢出桶；同一词面有多条读音时在 LIMIT 前去重，避免吞掉后面的建议。
         for size in
             char_count as usize + 1..=MAXIMUM_NUMBERED_SYLLABLES.max(char_count as usize) + 1
@@ -691,19 +717,20 @@ impl PinyinDatabase {
         reserve_hint: usize,
         result: &mut HashMap<String, Vec<DictRow>>,
     ) {
-        const CHUNK_SIZE: usize = 256;
-        if table.is_empty() || table_keys.is_empty() || per_key_limit == 0 {
+        if self.mmap.is_some() {
+            for key in table_keys {
+                if crate::session::cancellation::cancelled() {
+                    break;
+                }
+                let rows = self.exact_table_rows(table, key, per_key_limit);
+                if !rows.is_empty() {
+                    result.insert((*key).to_owned(), rows);
+                }
+            }
             return;
         }
-        if table_keys.len() == 1 {
-            let key = table_keys[0];
-            let rows = self.exact_table_rows(table, key, per_key_limit);
-            if !rows.is_empty() {
-                if result.capacity() == 0 {
-                    result.reserve(reserve_hint);
-                }
-                result.insert(key.to_owned(), rows);
-            }
+        const CHUNK_SIZE: usize = 256;
+        if table.is_empty() || table_keys.is_empty() || per_key_limit == 0 {
             return;
         }
         let push_row = |result: &mut HashMap<String, Vec<DictRow>>, row: DictRow| {
@@ -811,58 +838,66 @@ impl PinyinDatabase {
                 table_codes.push(code.as_str());
             }
         }
+        let guard = self.overlay.read();
         let mut rows = Vec::new();
-        let has_overlay = self.overlay.has_pinyin();
-        for (table, table_codes) in &codes_by_table {
-            if has_overlay {
-                let guard = self.overlay.read();
-                if let Some(table_overlay) = guard.pinyin.get(table) {
-                    let fetch_limit = table_limit.saturating_add(table_overlay.deleted.len());
-                    let sql = jianpin_batch_sql(table, table_codes.len(), sql_limit(fetch_limit));
-                    let base = self.rows(
-                        &sql,
-                        params_from_iter(table_codes),
-                        query_capacity(table_limit),
-                    );
-                    let page = merge_pinyin_overlay_rows(base, table_overlay, table_limit, |row| {
-                        table_codes.contains(&row.jp.as_str())
-                    });
-                    if !page.is_empty() {
-                        if rows.capacity() == 0 {
-                            rows.reserve_exact(table_limit.min(128));
+        for (table, codes) in &codes_by_table {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
+            if self.mmap.is_none() && !self.overlay.has_pinyin() {
+                let sql = jianpin_batch_sql(table, codes.len(), sql_limit(table_limit));
+                let mut inline = [const { None }; INLINE_JIANPIN_ROWS];
+                let mut inline_len = 0;
+                let mut overflow = Vec::new();
+                self.visit_rows(&sql, params_from_iter(codes), |item| {
+                    if inline_len < INLINE_JIANPIN_ROWS {
+                        inline[inline_len] = Some(item);
+                        inline_len += 1;
+                    } else {
+                        if overflow.is_empty() {
+                            overflow.reserve_exact(query_capacity(table_limit).unwrap_or(128));
+                            overflow.extend(inline.iter_mut().map(|row| row.take().unwrap()));
                         }
-                        rows.extend(page);
+                        overflow.push(item);
                     }
+                });
+                if inline_len == 0 {
                     continue;
                 }
-            }
-            let sql = jianpin_batch_sql(table, table_codes.len(), sql_limit(table_limit));
-            let mut inline = [const { None }; INLINE_JIANPIN_ROWS];
-            let mut inline_len = 0;
-            let mut overflow = Vec::new();
-            self.visit_rows(&sql, params_from_iter(table_codes), |item| {
-                if inline_len < INLINE_JIANPIN_ROWS {
-                    inline[inline_len] = Some(item);
-                    inline_len += 1;
-                } else {
-                    if overflow.is_empty() {
-                        overflow.reserve_exact(query_capacity(table_limit).unwrap_or(128));
-                        overflow.extend(inline.iter_mut().map(|row| row.take().unwrap()));
-                    }
-                    overflow.push(item);
+                if rows.capacity() == 0 {
+                    rows.reserve_exact(table_limit.min(128));
                 }
-            });
-            if inline_len == 0 {
+                // 按实际页长一次追加，保持不均匀多表结果的原扩容行为。
+                if overflow.is_empty() {
+                    rows.extend(inline.into_iter().take(inline_len).map(Option::unwrap));
+                } else {
+                    rows.extend(overflow);
+                }
                 continue;
             }
-            if rows.capacity() == 0 {
-                rows.reserve_exact(table_limit.min(128));
-            }
-            // 按实际页长一次追加，保持不均匀多表结果的原扩容行为。
-            if overflow.is_empty() {
-                rows.extend(inline.into_iter().take(inline_len).map(Option::unwrap));
+            let overlay = guard.pinyin.get(table);
+            let fetch = table_limit.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
+            let mut base = if let Some(mmap) = &self.mmap {
+                let mut base: Vec<_> = codes
+                    .iter()
+                    .flat_map(|code| mmap.jianpin(table, code))
+                    .collect();
+                base.sort_by_key(|r| std::cmp::Reverse(r.weight));
+                base
             } else {
-                rows.extend(overflow);
+                self.rows(
+                    &jianpin_batch_sql(table, codes.len(), sql_limit(fetch)),
+                    params_from_iter(codes),
+                    query_capacity(table_limit),
+                )
+            };
+            base.truncate(fetch);
+            if let Some(overlay) = overlay {
+                rows.extend(merge_pinyin_overlay_rows(base, overlay, table_limit, |r| {
+                    codes.contains(&r.jp.as_str())
+                }));
+            } else {
+                rows.extend(base.into_iter().take(table_limit));
             }
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
@@ -969,66 +1004,51 @@ impl PinyinDatabase {
         if han.is_empty() || !self.is_open() {
             return false;
         }
-        if self.overlay.has_pinyin() {
-            let guard = self.overlay.read();
-            for initial in SHIPPED_INITIALS.bytes() {
-                let Some(table) = quanpin_table(1, initial) else {
+        if let Some(mmap) = &self.mmap {
+            return han.chars().count() == 1
+                && (mmap
+                    .readings(han.chars().next().unwrap())
+                    .iter()
+                    .any(|r| self.find_weight(&r.key, han).is_some())
+                    || self
+                        .overlay
+                        .read()
+                        .pinyin
+                        .values()
+                        .any(|t| t.upserts.iter().any(|r| r.value == han)));
+        }
+        let guard = self.overlay.read();
+        for initial in SHIPPED_INITIALS.bytes() {
+            let table = quanpin_table(1, initial).expect("合法声母");
+            let overlay = guard.pinyin.get(&table);
+            if overlay.is_some_and(|t| t.upserts.iter().any(|r| r.value == han)) {
+                return true;
+            }
+            let Some(connection) = &self.connection else {
+                continue;
+            };
+            if let Some(overlay) = overlay.filter(|t| !t.deleted.is_empty()) {
+                let Ok(mut statement) = connection
+                    .prepare_cached(&format!("SELECT key FROM \"{table}\" WHERE value=?1"))
+                else {
                     continue;
                 };
-                if let Some(table_overlay) = guard.pinyin.get(&table) {
-                    if table_overlay.upserts.iter().any(|row| row.value == han) {
+                let Ok(mut rows) = statement.query([han]) else {
+                    continue;
+                };
+                while let Ok(Some(row)) = rows.next() {
+                    if column_text(row, 0).is_ok_and(|key| !overlay.is_deleted(&key, han)) {
                         return true;
                     }
                 }
+            } else if connection
+                .prepare_cached(&han_char_exists_sql(&table))
+                .is_ok_and(|mut s| s.exists([han]).unwrap_or(false))
+            {
+                return true;
             }
-            let Some(connection) = &self.connection else {
-                return false;
-            };
-            return SHIPPED_INITIALS.bytes().any(|initial| {
-                let Some(table) = quanpin_table(1, initial) else {
-                    return false;
-                };
-                if let Some(table_overlay) = guard.pinyin.get(&table) {
-                    if !table_overlay.deleted.is_empty() {
-                        let sql = format!("SELECT key FROM \"{table}\" WHERE value=?1");
-                        let Ok(mut stmt) = connection.prepare_cached(&sql) else {
-                            return false;
-                        };
-                        let Ok(mut rows) = stmt.query((han,)) else {
-                            return false;
-                        };
-                        while let Ok(Some(row)) = rows.next() {
-                            if let Ok(key) = column_text(row, 0) {
-                                if !table_overlay.is_deleted(&key, han) {
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
-                    }
-                }
-                let Ok(mut statement) =
-                    connection.prepare_cached(&han_char_exists_sql(table.as_str()))
-                else {
-                    return false;
-                };
-                statement.exists((han,)).unwrap_or(false)
-            });
         }
-        let Some(connection) = &self.connection else {
-            return false;
-        };
-        SHIPPED_INITIALS.bytes().any(|initial| {
-            let Some(table) = quanpin_table(1, initial) else {
-                return false;
-            };
-            // A table that fails to prepare is skipped (QQ:1034-1038).
-            let Ok(mut statement) = connection.prepare_cached(&han_char_exists_sql(table.as_str()))
-            else {
-                return false;
-            };
-            statement.exists((han,)).unwrap_or(false)
-        })
+        false
     }
 
     /// 按原键的段数选表，查询 `key` 与 `value` 的首行权重（QD:484-499）。
@@ -1045,12 +1065,19 @@ impl PinyinDatabase {
                 }
             }
         }
+        if self.mmap.is_some() {
+            return self
+                .exact_table_rows(&table, key, usize::MAX)
+                .iter()
+                .find(|r| r.value == value)
+                .map(|r| r.weight);
+        }
         let connection = self.connection.as_ref()?;
         // 缺表或首步失败沿用参考实现的未找到结果（QD:490-497）。
         let mut statement = connection.prepare_cached(&find_weight_sql(&table)).ok()?;
-        let mut rows = statement.query((key, value)).ok()?;
-        let row = rows.next().ok()??;
-        column_i64(row, 0).ok()
+        statement
+            .query_row((key, value), |row| column_i64(row, 0))
+            .ok()
     }
 
     pub(crate) fn file_contains_word(path: &Path, key: &str, value: &str) -> bool {
@@ -1068,6 +1095,7 @@ impl PinyinDatabase {
         let _ = connection.busy_timeout(BUSY_TIMEOUT);
         let database = Self {
             connection: Some(connection),
+            mmap: None,
             read_only: true,
             data_version: None,
             overlay: SharedUserOverlay::default(),
@@ -1104,54 +1132,97 @@ impl PinyinDatabase {
     }
 
     fn exact_table_rows(&self, table: &str, key: &str, limit: usize) -> Vec<DictRow> {
-        if self.overlay.has_pinyin() {
-            let guard = self.overlay.read();
-            if let Some(table_overlay) = guard.pinyin.get(table) {
-                let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
-                let base = self.rows(
-                    &exact_sql(table, sql_limit(fetch_limit)),
-                    [key],
-                    query_capacity(limit),
-                );
-                return merge_pinyin_overlay_rows(base, table_overlay, limit, |row| row.key == key);
-            }
-        }
-        self.rows(
-            &exact_sql(table, sql_limit(limit)),
-            [key],
-            query_capacity(limit),
-        )
+        self.table_rows(table, key, None, limit)
     }
-
     fn range_table_rows(
         &self,
         table: &str,
         prefix: &str,
-        upper_bound: &str,
+        upper: &str,
         limit: usize,
     ) -> Vec<DictRow> {
-        if self.overlay.has_pinyin() {
-            let guard = self.overlay.read();
-            if let Some(table_overlay) = guard.pinyin.get(table) {
-                let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
-                let base = self.rows(
-                    &range_sql(table, sql_limit(fetch_limit)),
-                    [prefix, upper_bound],
-                    query_capacity(limit),
-                );
-                return merge_pinyin_overlay_rows(base, table_overlay, limit, |row| {
-                    row.key.as_str() >= prefix && row.key.as_str() < upper_bound
-                });
-            }
+        self.table_rows(table, prefix, Some(upper), limit)
+    }
+    fn table_rows(
+        &self,
+        table: &str,
+        lower: &str,
+        upper: Option<&str>,
+        limit: usize,
+    ) -> Vec<DictRow> {
+        let guard = self.overlay.read();
+        let overlay = guard.pinyin.get(table);
+        let fetch = limit.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
+        let mut rows = if let Some(mmap) = &self.mmap {
+            mmap.range(table, lower, upper.unwrap_or(&format!("{lower}\0")))
+        } else if let Some(upper) = upper {
+            self.rows(
+                &range_sql(table, sql_limit(fetch)),
+                [lower, upper],
+                query_capacity(limit),
+            )
+        } else {
+            self.rows(
+                &exact_sql(table, sql_limit(fetch)),
+                [lower],
+                query_capacity(limit),
+            )
+        };
+        rows.truncate(fetch);
+        if let Some(overlay) = overlay {
+            merge_pinyin_overlay_rows(rows, overlay, limit, |r| {
+                upper.map_or(r.key == lower, |upper| {
+                    r.key.as_str() >= lower && r.key.as_str() < upper
+                })
+            })
+        } else {
+            rows.truncate(limit);
+            rows
         }
-        self.rows(
-            &range_sql(table, sql_limit(limit)),
-            [prefix, upper_bound],
-            query_capacity(limit),
-        )
+    }
+    fn jianpin_table_rows(
+        &self,
+        table: &str,
+        jp: &str,
+        scan: usize,
+        limit: usize,
+        accept: impl Fn(&str) -> bool,
+    ) -> Vec<DictRow> {
+        let guard = self.overlay.read();
+        let overlay = guard.pinyin.get(table);
+        let fetch = scan.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
+        let mut base = Vec::new();
+        let mut visit = |row: DictRow| {
+            if !accept(&row.key)
+                || overlay.is_some_and(|o| {
+                    o.is_deleted(&row.key, &row.value) || o.has_upsert(&row.key, &row.value)
+                })
+            {
+                return true;
+            }
+            if base.capacity() == 0 {
+                base.reserve_exact(limit.min(128));
+            }
+            base.push(row);
+            base.len() < limit
+        };
+        if let Some(mmap) = &self.mmap {
+            for row in mmap.jianpin(table, jp).into_iter().take(fetch) {
+                if !visit(row) {
+                    break;
+                }
+            }
+        } else {
+            self.visit_rows_until(&jianpin_sql(table, sql_limit(fetch)), [jp], visit);
+        }
+        if let Some(overlay) = overlay {
+            merge_pinyin_overlay_rows(base, overlay, limit, |r| r.jp == jp && accept(&r.key))
+        } else {
+            base
+        }
     }
 
-    /// QQ:840-898, the statement-cached cascade.
+    /// 精确、末段前缀、混合简拼、纯简拼依次级联；两种底库共用覆盖层和匹配规则。
     fn query_single_cut_keyed(
         &self,
         segments: &[String],
@@ -1163,125 +1234,44 @@ impl PinyinDatabase {
         };
         let key = join_segments(segments);
         let jp = segments_to_jianpin(segments);
-        let bound = sql_limit(limit);
-
         if can_match_exact_key(segments) {
-            let rows = self.exact_table_rows(&table, key.as_str(), limit);
+            let rows = self.exact_table_rows(&table, &key, limit);
             if !rows.is_empty() {
                 return rows;
             }
         }
-
-        // The pattern always ends in the last segment's `%`; an inner single letter keeps its literal `%`, so that range matches nothing and the input moves on to the mixed step (QQ:854-856).
         let pattern = build_key_like_pattern(segments);
         let prefix = &pattern[..pattern.len() - 1];
-        let upper_bound = key_prefix_upper_bound(prefix);
-        let rows = self.range_table_rows(&table, prefix, upper_bound.as_str(), limit);
+        let rows = self.range_table_rows(&table, prefix, &key_prefix_upper_bound(prefix), limit);
         if !rows.is_empty() {
             return rows;
         }
-
         if needs_mixed_jianpin_query(segments, source) {
-            let scan_limit_value = build_mixed_jianpin_scan_limit(limit);
-            if self.overlay.has_pinyin() {
-                let guard = self.overlay.read();
-                if let Some(table_overlay) = guard.pinyin.get(&table) {
-                    let fetch_limit = scan_limit_value.saturating_add(table_overlay.deleted.len());
-                    let scan_limit = sql_limit(fetch_limit);
-                    let mut base = Vec::new();
-                    self.visit_rows_until(&jianpin_sql(&table, scan_limit), [jp.as_str()], |row| {
-                        if table_overlay.is_deleted(&row.key, &row.value)
-                            || table_overlay.has_upsert(&row.key, &row.value)
-                            || !matches_mixed_segments(&row.key, segments, source)
-                        {
-                            return true;
-                        }
-                        if base.capacity() == 0 {
-                            base.reserve_exact(limit.min(128));
-                        }
-                        base.push(row);
-                        base.len() < limit
-                    });
-                    let merged = merge_pinyin_overlay_rows(base, table_overlay, limit, |row| {
-                        row.jp == jp && matches_mixed_segments(&row.key, segments, source)
-                    });
-                    if !merged.is_empty() {
-                        return merged;
-                    }
-                } else {
-                    drop(guard);
-                    let scan_limit = sql_limit(scan_limit_value);
-                    let mut rows = Vec::new();
-                    self.visit_rows_until(&jianpin_sql(&table, scan_limit), [jp.as_str()], |row| {
-                        if rows.len() >= limit {
-                            return false;
-                        }
-                        if !matches_mixed_segments(&row.key, segments, source) {
-                            return true;
-                        }
-                        if rows.capacity() == 0 {
-                            rows.reserve_exact(limit.min(128));
-                        }
-                        rows.push(row);
-                        rows.len() < limit
-                    });
-                    if !rows.is_empty() {
-                        return rows;
-                    }
-                }
-            } else {
-                let scan_limit = sql_limit(scan_limit_value);
-                // 过滤扫描行时直接写入结果；首次命中才按原提示预留，避免整页临时缓冲。
-                let mut rows = Vec::new();
-                self.visit_rows_until(&jianpin_sql(&table, scan_limit), [jp.as_str()], |row| {
-                    if rows.len() >= limit {
-                        return false;
-                    }
-                    if !matches_mixed_segments(&row.key, segments, source) {
-                        return true;
-                    }
-                    if rows.capacity() == 0 {
-                        rows.reserve_exact(limit.min(128));
-                    }
-                    rows.push(row);
-                    rows.len() < limit
-                });
-                if !rows.is_empty() {
-                    return rows;
-                }
+            let rows = self.jianpin_table_rows(
+                &table,
+                &jp,
+                build_mixed_jianpin_scan_limit(limit),
+                limit,
+                |key| matches_mixed_segments(key, segments, source),
+            );
+            if !rows.is_empty() {
+                return rows;
             }
         }
-
-        if !is_pure_jianpin(segments) {
-            return Vec::new();
+        if is_pure_jianpin(segments) {
+            self.jianpin_table_rows(&table, &jp, limit, limit, |_| true)
+        } else {
+            Vec::new()
         }
-        if self.overlay.has_pinyin() {
-            let guard = self.overlay.read();
-            if let Some(table_overlay) = guard.pinyin.get(&table) {
-                let fetch_limit = limit.saturating_add(table_overlay.deleted.len());
-                let base = self.rows(
-                    &jianpin_sql(&table, sql_limit(fetch_limit)),
-                    [jp.as_str()],
-                    query_capacity(limit),
-                );
-                return merge_pinyin_overlay_rows(base, table_overlay, limit, |row| row.jp == jp);
-            }
-        }
-        self.rows(
-            &jianpin_sql(&table, bound),
-            [jp.as_str()],
-            query_capacity(limit),
-        )
     }
 
-    /// 末段已定的双拼级联：先精确查整串；没有时只有前面含单键段（手动分隔）才需要按简拼扫描，扫描结果要求末段音节原样相同。前缀区间只会补全末段，纯简拼会把末段也当声母，两步都不做。
+    /// 双拼已定末段只能精确匹配，手动分隔的前部仍可按简拼展开。
     fn query_fixed_tail_single_cut_keyed(&self, segments: &[String], limit: usize) -> Vec<DictRow> {
         let Some(table) = build_table_name(segments) else {
             return Vec::new();
         };
         if can_match_exact_key(segments) {
-            let key = join_segments(segments);
-            let rows = self.exact_table_rows(&table, key.as_str(), limit);
+            let rows = self.exact_table_rows(&table, &join_segments(segments), limit);
             if !rows.is_empty() {
                 return rows;
             }
@@ -1292,58 +1282,28 @@ impl PinyinDatabase {
         }
         let tail = segments.last().map(String::as_str);
         let jp = segments_to_jianpin(segments);
-        let scan_limit_value = build_mixed_jianpin_scan_limit(limit);
-        if self.overlay.has_pinyin() {
-            let guard = self.overlay.read();
-            if let Some(table_overlay) = guard.pinyin.get(&table) {
-                let fetch_limit = scan_limit_value.saturating_add(table_overlay.deleted.len());
-                let scan_limit = sql_limit(fetch_limit);
-                let mut base = Vec::new();
-                self.visit_rows_until(&jianpin_sql(&table, scan_limit), [jp.as_str()], |row| {
-                    if table_overlay.is_deleted(&row.key, &row.value)
-                        || table_overlay.has_upsert(&row.key, &row.value)
-                        || row.key.rsplit('\'').next() != tail
-                        || !matches_mixed_segments(&row.key, segments, source)
-                    {
-                        return true;
-                    }
-                    if base.capacity() == 0 {
-                        base.reserve_exact(limit.min(128));
-                    }
-                    base.push(row);
-                    base.len() < limit
-                });
-                return merge_pinyin_overlay_rows(base, table_overlay, limit, |row| {
-                    row.jp == jp
-                        && row.key.rsplit('\'').next() == tail
-                        && matches_mixed_segments(&row.key, segments, source)
-                });
-            }
-        }
-        let scan_limit = sql_limit(scan_limit_value);
-        let mut rows = Vec::new();
-        self.visit_rows_until(&jianpin_sql(&table, scan_limit), [jp.as_str()], |row| {
-            if rows.len() >= limit {
-                return false;
-            }
-            if row.key.rsplit('\'').next() != tail
-                || !matches_mixed_segments(&row.key, segments, source)
-            {
-                return true;
-            }
-            if rows.capacity() == 0 {
-                rows.reserve_exact(limit.min(128));
-            }
-            rows.push(row);
-            rows.len() < limit
-        });
-        rows
+        self.jianpin_table_rows(
+            &table,
+            &jp,
+            build_mixed_jianpin_scan_limit(limit),
+            limit,
+            |key| key.rsplit('\'').next() == tail && matches_mixed_segments(key, segments, source),
+        )
     }
 
     /// QQ:686-740：按键数生成 `IN (...)` 语句，`prepare_cached` 按语句文本分别缓存。
     fn batch_rows<K: AsRef<str>>(&self, table: &str, keys: &[K], limit: usize) -> Vec<DictRow> {
         if table.is_empty() || keys.is_empty() || limit == 0 {
             return Vec::new();
+        }
+        if self.mmap.is_some() {
+            let mut rows = Vec::new();
+            for key in keys {
+                rows.extend(self.exact_table_rows(table, key.as_ref(), limit));
+            }
+            rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
+            rows.truncate(limit);
+            return rows;
         }
         if self.overlay.has_pinyin() {
             let guard = self.overlay.read();

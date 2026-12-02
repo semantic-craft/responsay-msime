@@ -18,7 +18,63 @@ mod helpcode_entry;
 mod input;
 mod jianpin_slash;
 mod learning;
+pub(crate) mod cancellation {
+    //! 宿主持有代数即可抢占后台解码，无需获取会话锁；作用域只在线程内传递读检查。
+    use std::{
+        cell::RefCell,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+    };
+    thread_local! { static ACTIVE: RefCell<Option<(Arc<AtomicU64>,u64,u8)>> = const { RefCell::new(None) }; }
+    #[cfg(test)]
+    thread_local! {pub(crate) static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const {RefCell::new(None)};}
+    pub(crate) struct Scope(Option<(Arc<AtomicU64>, u64, u8)>);
+    impl Scope {
+        pub(crate) fn enter(token: Arc<AtomicU64>) -> Self {
+            let epoch = token.load(Ordering::Relaxed);
+            Self(ACTIVE.with(|s| s.replace(Some((token, epoch, 0)))))
+        }
+        pub(crate) fn phase(phase: u8) -> Self {
+            Self(ACTIVE.with(|s| {
+                let mut v = s.borrow_mut();
+                let old = v.clone();
+                if let Some((_, _, stage)) = v.as_mut() {
+                    *stage = phase;
+                }
+                old
+            }))
+        }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            ACTIVE.with(|s| s.replace(self.0.take()));
+        }
+    }
+    pub(crate) fn cancelled() -> bool {
+        ACTIVE.with(|s| {
+            s.borrow().as_ref().is_some_and(|(token, epoch, stage)| {
+                if *stage != 2 {
+                    return false;
+                }
+                #[cfg(test)]
+                HOOK.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                        hook();
+                    }
+                });
+                token.load(Ordering::Relaxed) != *epoch
+            })
+        })
+    }
+    pub(crate) fn stage1() -> bool {
+        ACTIVE.with(|s| s.borrow().as_ref().is_some_and(|(_, _, stage)| *stage == 1))
+    }
+}
 mod literal;
+#[cfg(test)]
+mod mmap_tests;
 mod online;
 pub mod options;
 mod plugin_commands;
@@ -52,10 +108,57 @@ pub use clock::{Clock, LocalClock};
 use input::InputSession;
 pub use options::{CommittedPinyinSpan, HelpcodeTrigger, SessionOptions, SessionSnapshot};
 
+type NineKeyUpdate = (
+    std::any::TypeId,
+    Box<dyn FnOnce(&mut NineKeySession) + Send>,
+);
+struct LazyNineKey {
+    value: Option<NineKeySession>,
+    init: Option<Box<dyn FnOnce() -> NineKeySession + Send>>,
+    updates: Vec<NineKeyUpdate>,
+}
+impl LazyNineKey {
+    fn active(&self) -> bool {
+        self.value.as_ref().is_some_and(NineKeySession::active)
+    }
+    fn configure(&mut self, update: impl FnOnce(&mut NineKeySession) + Send + 'static) {
+        if let Some(value) = self.value.as_mut() {
+            update(value);
+        } else {
+            // 同一配置调用点只保留最新更新，未启用九键时不积累闭包链。
+            let key = std::any::Any::type_id(&update);
+            self.updates.retain(|(previous, _)| *previous != key);
+            self.updates.push((key, Box::new(update)));
+        }
+    }
+    fn command(&mut self, command: Command) -> KeyResult {
+        self.value
+            .as_mut()
+            .map_or_else(KeyResult::handled, |v| v.command(command))
+    }
+}
+impl std::ops::Deref for LazyNineKey {
+    type Target = NineKeySession;
+    fn deref(&self) -> &Self::Target {
+        self.value.as_ref().expect("只在九键已初始化时读取")
+    }
+}
+impl std::ops::DerefMut for LazyNineKey {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value.get_or_insert_with(|| {
+            let mut value = self.init.take().unwrap()();
+            for (_, update) in self.updates.drain(..) {
+                update(&mut value);
+            }
+            value
+        })
+    }
+}
 pub struct Session {
+    cancel: Arc<std::sync::atomic::AtomicU64>,
     // 输入会话包含多套提供者和候选状态；嵌套构造时只移动堆指针，保留编辑器的小栈。
     input: Box<InputSession>,
-    nine_key: NineKeySession,
+    nine_key: LazyNineKey,
     /// 触屏的组码网格：九键的数字从 `character` 进来，14 键的字母从 `grid_key` 进来；`None` 是不用网格。
     key_grid: Option<KeyGrid>,
     shuangpin_preedit_uses_raw: bool,
@@ -84,12 +187,29 @@ const _: fn() = || {
 };
 
 impl Session {
+    /// 可跨线程持有；新击键到来时先以 Relaxed 递增代数，再获取会话锁。
+    /// 外部同步 scorer/模型属于协作边界，返回后才能恢复引擎侧取消检查。
+    pub fn cancel_token(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.cancel)
+    }
     /// Validates the paths and every option (`INVALID_SESSION_OPTIONS`, `UNKNOWN_HELPCODE_SCHEMA`), loads the helpcode table and applies the options in the reference order (session.cpp:11-30, 57-66).
     pub fn new(options: SessionOptions) -> Result<Session> {
         options.paths.validate()?;
-        crate::user_dictionary::generation::check_read_only_layout(&options.paths)?;
-        let read_only_dictionaries =
-            !options.learning && options.paths.dictionaries == options.paths.resources;
+        let mmap = (!options.learning)
+            .then(|| {
+                crate::dictionary::pinyin_mmap::MmapPinyinStore::shared(
+                    &options
+                        .paths
+                        .dictionary(crate::assets::MAIN_DICTIONARY)
+                        .with_extension("mmap"),
+                )
+            })
+            .flatten();
+        if mmap.is_none() {
+            crate::user_dictionary::generation::check_read_only_layout(&options.paths)?;
+        }
+        let read_only_dictionaries = !options.learning
+            && (mmap.is_some() || options.paths.dictionaries == options.paths.resources);
         let overlay = SharedUserOverlay::default();
         if read_only_dictionaries {
             if let Some(data) = UserOverlayData::load_initial_for_user_dir(&options.paths.user_data)
@@ -102,43 +222,56 @@ impl Session {
             read_only_dictionaries,
             overlay.clone(),
         )?);
-        let mut nine_key = NineKeySession::new_with_options(
-            &options.paths,
-            options.learning,
-            options.frequency,
-            options.fuzzy_pinyin,
-            options.english,
-            options.enabled_schemes.contains(SchemeType::Quanpin),
-            options.single_character_only,
-            read_only_dictionaries,
-            overlay.clone(),
-        );
-        nine_key.set_stroke_dictionary(options.stroke_dictionary.clone());
-        nine_key.set_precise_nine_key(options.precise_nine_key);
-        nine_key.set_mixed_expressive(options.expressive);
-        nine_key.set_mixed_candidates_enabled(options.mixed_candidates);
-        nine_key.set_inline_date_time(
-            options
-                .local_modes
-                .date_time_inline
-                .then(|| Arc::clone(&input.clock.local)),
-        );
-        // 九键的整句与 26 键遵守同一组句子联想设置（#6059）。
-        nine_key.set_sentence_options(
-            options.sentence_association.clone(),
-            options.sentence_alternatives,
-        );
-        nine_key.set_first_page_rows(FirstPageRows::new(options.first_page_rows));
-        nine_key.set_rescoring_context(&options.rescoring_context);
-        // 九键选中的词记进同一个个人上下文模型，开关与 26 键相同（#6185）。
-        nine_key.set_personal_context_enabled(options.personal_context);
-        nine_key.set_mark_learned_words_user_inserted(options.mark_learned_words_user_inserted);
+        let grid_options = options.clone();
+        let grid_clock = Arc::clone(&input.clock.local);
+        let grid_overlay = overlay.clone();
+        let nine_key = LazyNineKey {
+            value: Default::default(),
+            updates: Vec::new(),
+            init: Some(Box::new(move || {
+                let options = grid_options;
+                let mut nine_key = NineKeySession::new_with_options(
+                    &options.paths,
+                    options.learning,
+                    options.frequency,
+                    options.fuzzy_pinyin,
+                    options.english,
+                    options.enabled_schemes.contains(SchemeType::Quanpin),
+                    options.single_character_only,
+                    read_only_dictionaries,
+                    grid_overlay.clone(),
+                );
+                nine_key.set_stroke_dictionary(options.stroke_dictionary.clone());
+                nine_key.set_precise_nine_key(options.precise_nine_key);
+                nine_key.set_mixed_expressive(options.expressive);
+                nine_key.set_mixed_candidates_enabled(options.mixed_candidates);
+                nine_key.set_inline_date_time(
+                    options
+                        .local_modes
+                        .date_time_inline
+                        .then(|| Arc::clone(&grid_clock)),
+                );
+                // 九键的整句与 26 键遵守同一组句子联想设置（#6059）。
+                nine_key.set_sentence_options(
+                    options.sentence_association.clone(),
+                    options.sentence_alternatives,
+                );
+                nine_key.set_first_page_rows(FirstPageRows::new(options.first_page_rows));
+                nine_key.set_rescoring_context(&options.rescoring_context);
+                // 九键选中的词记进同一个个人上下文模型，开关与 26 键相同（#6185）。
+                nine_key.set_personal_context_enabled(options.personal_context);
+                nine_key
+                    .set_mark_learned_words_user_inserted(options.mark_learned_words_user_inserted);
+                nine_key
+            })),
+        };
         let journal = if read_only_dictionaries {
             PathBuf::new()
         } else {
             options.paths.user(crate::assets::USER_JOURNAL)
         };
         Ok(Session {
+            cancel: Arc::default(),
             input,
             nine_key,
             key_grid: None,
@@ -171,7 +304,9 @@ impl Session {
         self.candidates_may_change();
         self.prediction.clear();
         self.input.on_user_overlay_changed();
-        self.nine_key.on_user_overlay_changed();
+        if let Some(v) = self.nine_key.value.as_mut() {
+            v.on_user_overlay_changed();
+        }
         Ok(())
     }
 
@@ -180,6 +315,7 @@ impl Session {
     }
 
     pub fn flush_deferred_candidates(&mut self) {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         if !self.candidates_dirty {
             return;
         }
@@ -240,8 +376,9 @@ impl Session {
     /// Replace the steady and local clocks, so tests can cross the 3 s / 8 s / 10 s personal-learning windows and the date/time mode can be pinned.
     pub fn set_clock(&mut self, clock: Clock) {
         if self.input.local_mode_options.date_time_inline {
+            let local = Arc::clone(&clock.local);
             self.nine_key
-                .set_inline_date_time(Some(Arc::clone(&clock.local)));
+                .configure(move |v| v.set_inline_date_time(Some(local)));
         }
         self.input.clock = clock;
     }
@@ -262,6 +399,7 @@ impl Session {
 
     /// One ASCII character; `shift_only` is a bare Shift+letter (local mode entry). 全拼下九键开启且没有别的组字时，数字 2-9 交给九宫格会话；九键双拼交的是方案用到的数字（可以有 1 和 0）；注音九键的数字由注音编辑器自己处理。待用的触点（[`Self::set_key_touch`]）只交给 26 键组字，九宫格的数字用不到它，一律在这一键后作废。
     pub fn character(&mut self, value: u8, shift_only: bool) -> KeyResult {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         let touch = self.input.pending_touch.take();
         if self.candidates_dirty && self.can_defer_quanpin_character(value, shift_only) {
             self.candidates_dirty = false;
@@ -399,8 +537,9 @@ impl Session {
         }
         self.key_grid = grid;
         let nine_key = grid == Some(KeyGrid::NineKey);
+        let english_only = nine_key && self.input.dedicated_english;
         self.nine_key
-            .set_english_only(nine_key && self.input.dedicated_english);
+            .configure(move |v| v.set_english_only(english_only));
         self.input.set_zhuyin_nine_key(nine_key);
     }
 
@@ -486,6 +625,7 @@ impl Session {
 
     /// 一条编辑命令。`CommitRaw` 原样上屏，专用英文里打的词学进英文词库（`SessionOptions::learn_english_on_enter`），`learn_typed_spellings_on_enter` 打开时还学临时模式与拼不成音节的拼音；`CommitRawWithoutLearning` 原样上屏、不学英文词。规则见 `session/raw_commit.rs`。
     pub fn command(&mut self, command: Command) -> KeyResult {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.flush_deferred_candidates();
         self.input.committed_spans.clear();
         if self.requires_candidate_selection()
@@ -630,6 +770,7 @@ impl Session {
     }
 
     pub fn select(&mut self, index: usize) -> KeyResult {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.candidates_may_change();
         self.input.pending_touch = None;
         if !self.prediction.rows.is_empty() {
@@ -775,8 +916,9 @@ impl Session {
         self.nine_key.command(Command::Cancel);
         self.input.set_dedicated_english_mode(enabled);
         // 九键在英文里用数字拼单词，在中文里拼音节，模式或网格改变时都要同步。
+        let english_only = self.key_grid == Some(KeyGrid::NineKey) && enabled;
         self.nine_key
-            .set_english_only(self.key_grid == Some(KeyGrid::NineKey) && enabled);
+            .configure(move |v| v.set_english_only(english_only));
     }
 
     /// 混输候选的读音能继续时，运行时应保留组字，不提前顶字上屏。
@@ -809,7 +951,8 @@ impl Session {
     pub fn set_english_mixed_candidates(&mut self, enabled: bool) {
         self.candidates_may_change();
         self.input.set_english_mixed_candidates(enabled);
-        self.nine_key.set_english_mixed_candidates(enabled);
+        self.nine_key
+            .configure(move |v| v.set_english_mixed_candidates(enabled));
     }
 
     /// 五笔拼音混输是否打开。
@@ -830,6 +973,7 @@ impl Session {
 
     /// 不改组字、按现在的整句池和整句打分器重新查一遍候选（`SchemeKey::Requery`），词库缓存不动，与 [`Self::reset_cache`] 不同。宿主停顿时才把逐键模型交给引擎、带着它重解一次时用，见 `msime_input_runtime::Runtime::settle_deferred_scorer`。
     pub fn recompute_candidates(&mut self) {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.candidates_may_change();
         self.input.recompute_candidates();
     }
@@ -954,7 +1098,8 @@ impl Session {
         self.candidates_may_change();
         self.prediction.clear();
         self.input.set_personal_context_enabled(enabled);
-        self.nine_key.set_personal_context_enabled(enabled);
+        self.nine_key
+            .configure(move |v| v.set_personal_context_enabled(enabled));
     }
 
     pub fn learning_enabled(&self) -> bool {
@@ -966,15 +1111,17 @@ impl Session {
         if self.input.learning_enabled == enabled
             && self.input.personal_context_enabled == enabled
             && self.input.learn_english_on_enter == enabled
-            && self.nine_key.learning_enabled() == enabled
-            && self.nine_key.personal_context_enabled() == enabled
+            && self.nine_key.value.as_ref().is_none_or(|v| {
+                v.learning_enabled() == enabled && v.personal_context_enabled() == enabled
+            })
         {
             return;
         }
         self.candidates_may_change();
         self.prediction.clear();
         self.input.set_learning_enabled(enabled);
-        self.nine_key.set_learning_enabled(enabled);
+        self.nine_key
+            .configure(move |v| v.set_learning_enabled(enabled));
     }
 
     /// 当前组字是否预留云候选席位；运行时在修改前据此判断候选身份是否会变化。
@@ -1000,14 +1147,17 @@ impl Session {
     /// The committed text the neural sentence models condition on, updated without rebuilding the session. Only the last 64 characters matter.
     pub fn set_rescoring_context(&mut self, context: &str) {
         self.input.set_rescoring_context(context);
-        self.nine_key.set_rescoring_context(context);
+        let context = context.to_owned();
+        self.nine_key
+            .configure(move |v| v.set_rescoring_context(&context));
     }
 
     /// 首页行数只决定词库要不要并入补全词。`Runtime` 建立、换引擎和宿主改每页候选数（`Runtime::set_page_size`）时都调它，因此引擎的首屏门槛和分页始终同源，不必等下一次因别的偏好变化重建引擎。
     pub fn set_first_page_rows(&mut self, rows: FirstPageRows) {
         self.candidates_may_change();
         self.input.set_first_page_rows(rows);
-        self.nine_key.set_first_page_rows(rows);
+        self.nine_key
+            .configure(move |v| v.set_first_page_rows(rows));
     }
 
     /// 调频方式（`SessionOptions::frequency`），不重建会话就换掉；26 键和九宫格一起换。从下一次选择起按新方式学，已经学下的排序照旧生效，眼前的候选不重排。`trigger_count` 或 `linear_step` 不在 1..=10 时是 `INVALID_SESSION_OPTIONS`（建会话时同样的检查），什么也不改。
@@ -1017,7 +1167,7 @@ impl Session {
         }
         self.candidates_may_change();
         self.input.frequency = options;
-        self.nine_key.set_frequency(options);
+        self.nine_key.configure(move |v| v.set_frequency(options));
         Ok(())
     }
 

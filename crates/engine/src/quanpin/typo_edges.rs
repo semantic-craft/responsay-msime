@@ -151,6 +151,9 @@ fn collect_typo_edges_with_scale(
         &mut planned,
     );
     for entry in &mut planned {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         entry.penalty *= penalty_scale;
     }
     lookup_planned_edges(database, span_cache, &planned)
@@ -545,6 +548,9 @@ fn plan_edit_keys_skipping(
         count + 1
     };
     for start in 0..n {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         let mut length = prefix;
         let mut window_has_weak = false;
         for end in start + 1..=n.min(start + MAX_EDIT_WINDOW_SYLLABLES) {
@@ -616,6 +622,9 @@ fn plan_edit_keys_skipping(
         let reserved = tail_indices.iter().copied().filter(|_| tail_pass);
         let regular = (0..readings.len()).filter(|_| !tail_pass);
         'readings: for index in reserved.chain(regular) {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             let (start, end, _, edit) = &readings[index];
             if tail_pass && *start < tail_start {
                 continue;
@@ -719,6 +728,9 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
     // 重复相邻字母的误触（如 `wo'o'men -> wo'men`、`da'a'jia -> da'jia`）优先按更低罚分归类。
     if autocorrect_types & INSERTION != 0 && length > 2 {
         for i in 0..length {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             let repeated = (i > 0 && letters[i] == letters[i - 1])
                 || (i + 1 < length && letters[i] == letters[i + 1]);
             if !repeated {
@@ -743,6 +755,9 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
     if autocorrect_types & NEIGHBOR != 0 && length >= 2 {
         edited[..length].copy_from_slice(letters);
         for i in 0..length {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             let original = letters[i];
             for &key in adjacent_keys(original) {
                 edited[i] = key;
@@ -754,6 +769,9 @@ fn window_edits(literal: &[String], autocorrect_types: u32) -> Vec<WindowEdit> {
     // 多按了一个字母：改正是删掉它（重复相邻字母已在上方优先尝试）。
     if autocorrect_types & INSERTION != 0 && length > 2 {
         for i in 0..length {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             let repeated = (i > 0 && letters[i] == letters[i - 1])
                 || (i + 1 < length && letters[i] == letters[i + 1]);
             if repeated {
@@ -881,6 +899,9 @@ fn lookup_planned_edges(
     let mut seen_slots = [DEDUP_EMPTY; DEDUP_TABLE_SIZE];
     let mut seeded = false;
     for entry in planned {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         // 字母级纠错键可能和一换一的键同一个键、跨度不同（xian'zai 盖住 0..2 和 0..3）。同一个键只查一次：重复的那次在 `fetched` 里已经取不到，会拿空行把刚写进缓存的结果覆盖掉。
         if span_cache.get_ref(&entry.key).is_none() {
             let is_new = if misses.len() < LINEAR_DEDUP_LIMIT && !seeded {
@@ -939,6 +960,9 @@ fn lookup_planned_edges(
     if !misses.is_empty() {
         let mut fetched = database.query_exact_keys_per_key(&misses, TYPO_ROWS_PER_KEY);
         for key in misses {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
             let key_rows = fetched.remove(&key).unwrap_or_default();
             span_cache.insert(key, key_rows);
         }
@@ -951,6 +975,9 @@ fn lookup_planned_edges(
         .fold(0usize, |count, rows| count.saturating_add(rows.len()));
     let mut edges = Vec::with_capacity(edge_count);
     for entry in planned {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         let Some(found) = span_cache.get_ref(&entry.key) else {
             continue;
         };
@@ -1094,6 +1121,9 @@ fn plan_keys_with<'t>(
     let mut seen = KeyDedupIndex::new();
     let mut variants = Vec::new();
     'positions: for position in positions {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         if planned.len() >= TYPO_KEY_BUDGET {
             break;
         }
@@ -1321,6 +1351,9 @@ pub(crate) fn collect_priced_quanpin_typo_edges(
         &mut planned,
     );
     for entry in &mut planned {
+        if crate::session::cancellation::cancelled() {
+            break;
+        }
         entry.penalty *= QUANPIN_TYPO_PENALTY_SCALE;
     }
     lookup_planned_edges(database, span_cache, &planned)

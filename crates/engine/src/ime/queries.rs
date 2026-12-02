@@ -80,6 +80,7 @@ pub struct CandidateQueries {
     /// 宿主开着繁体输出：拆字行按转换后的字形去重。
     chaizi_traditional_output: bool,
     read_only: bool,
+    mmap: Option<std::sync::Arc<crate::dictionary::pinyin_mmap::MmapPinyinStore>>,
     overlay: SharedUserOverlay,
 }
 
@@ -106,6 +107,15 @@ impl CandidateQueries {
             mentions: Vec::new(),
             mention_places: false,
             chaizi_traditional_output: false,
+            mmap: read_only
+                .then(|| {
+                    crate::dictionary::pinyin_mmap::MmapPinyinStore::shared(
+                        &paths
+                            .dictionary(assets::MAIN_DICTIONARY)
+                            .with_extension("mmap"),
+                    )
+                })
+                .flatten(),
             read_only,
             overlay,
         }
@@ -237,12 +247,46 @@ impl CandidateQueries {
         if code.is_empty() || !code.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return;
         }
-        let merged = query_exact_quick_phrases_with_overlay(
-            code,
-            &self.paths.dictionary(assets::MAIN_DICTIONARY),
-            &self.quick_phrase_table,
-            &self.overlay,
-        );
+        let merged = if let Some(mmap) = &self.mmap {
+            let guard = self.overlay.read();
+            let quick = &guard.quick;
+            let mut rows = mmap.quick.clone();
+            rows.retain(|r| {
+                r.key == code
+                    && !quick.is_deleted(&r.key, &r.value)
+                    && !quick.has_upsert(&r.key, &r.value)
+            });
+            rows.extend(quick.upserts.iter().filter(|r| r.key == code).map(|r| {
+                crate::dictionary::DictRow {
+                    key: r.key.clone(),
+                    value: r.value.clone(),
+                    weight: r.weight,
+                }
+            }));
+            rows.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.value.cmp(&b.value)));
+            rows.truncate(crate::local::quick_phrase::RESULT_LIMIT);
+            let result = crate::local::LocalQueryResult {
+                candidates: rows
+                    .into_iter()
+                    .map(|r| {
+                        WordItem::new(r.key, r.value, r.weight, CandidateSource::QuickPhrase, "")
+                    })
+                    .collect(),
+                diagnostic: None,
+            };
+            let start = self
+                .quick_phrase_table
+                .partition_point(|r| r.key.as_str() < code);
+            let end = start + self.quick_phrase_table[start..].partition_point(|r| r.key == code);
+            merge_quick_phrases(code, result, &self.quick_phrase_table[start..end])
+        } else {
+            query_exact_quick_phrases_with_overlay(
+                code,
+                &self.paths.dictionary(assets::MAIN_DICTIONARY),
+                &self.quick_phrase_table,
+                &self.overlay,
+            )
+        };
         let phrases: Vec<WordItem> = merged
             .candidates
             .into_iter()
@@ -374,11 +418,12 @@ impl CandidateQueries {
         let paths = &self.paths;
         let overlay = &self.overlay;
         self.english.get_or_insert_with(|| {
-            EnglishDictionary::open_with_overlay(
+            EnglishDictionary::open_with_options(
                 &paths.dictionary(assets::ENGLISH_DICTIONARY),
                 Some(&paths.resource(assets::TRANSLATIONS)),
                 Some(&paths.user(assets::LEARNED_GLOSSES)),
                 overlay.clone(),
+                self.read_only,
             )
         })
     }
