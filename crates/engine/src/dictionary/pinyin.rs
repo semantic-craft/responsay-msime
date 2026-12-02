@@ -490,6 +490,7 @@ impl PinyinDatabase {
                 if r.key.starts_with(&prefix)
                     && r.value.starts_with(word)
                     && r.value.len() > word.len()
+                    && crate::text::is_all_han(&r.value[word.len()..])
                 {
                     rows.retain(|base| base.value != r.value[word.len()..]);
                     let cut = r
@@ -1298,8 +1299,13 @@ impl PinyinDatabase {
         }
         if self.mmap.is_some() {
             let mut rows = Vec::new();
-            for key in keys {
-                rows.extend(self.exact_table_rows(table, key.as_ref(), limit));
+            let mut seen = HashSet::new();
+            for key in keys
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|key| seen.insert(*key))
+            {
+                rows.extend(self.exact_table_rows(table, key, limit));
             }
             rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
             rows.truncate(limit);

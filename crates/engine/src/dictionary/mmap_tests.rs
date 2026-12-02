@@ -78,6 +78,142 @@ fn pinyin_image() -> Vec<u8> {
     words(&mut s[13], &['你' as usize, 0, 1]);
     image(f::PINYIN_MAGIC, &s)
 }
+
+pub(crate) fn rows_fixture(
+    dir: &std::path::Path,
+    rows: &[(&str, &str, i64)],
+) -> std::path::PathBuf {
+    let mut rows = rows.to_vec();
+    let bucket = |key: &str| {
+        (key.split('\'').count().min(8) - 1) * 26 + usize::from(key.as_bytes()[0] - b'a')
+    };
+    rows.sort_by(|a, b| {
+        bucket(a.0)
+            .cmp(&bucket(b.0))
+            .then(a.0.cmp(b.0))
+            .then(b.2.cmp(&a.2))
+    });
+    let tables: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            crate::format::build_table_name(&r.0.split('\'').map(str::to_owned).collect::<Vec<_>>())
+                .unwrap()
+        })
+        .collect();
+    let sql_rows: Vec<_> = rows
+        .iter()
+        .zip(&tables)
+        .map(|(r, t)| (t.as_str(), r.0, r.1, r.2))
+        .collect();
+    let path = fixtures::pinyin_db(dir, &sql_rows);
+    let mut s: [Vec<u8>; 14] = std::array::from_fn(|_| Vec::new());
+    words(&mut s[0], &[0, 0]);
+    let mut key_count = 0;
+    for b in 0..208 {
+        let start = key_count;
+        for (index, r) in rows.iter().enumerate().filter(|(_, r)| bucket(r.0) == b) {
+            if index == 0 || rows[index - 1].0 != r.0 {
+                let offset = s[2].len();
+                words(&mut s[3], &[offset, index, r.2 as usize]);
+                s[2].extend(r.0.as_bytes());
+                key_count += 1;
+            }
+            let packed =
+                (s[5].len() << 8) | (r.1.len() << 1) | usize::from(crate::text::is_all_han(r.1));
+            words(&mut s[4], &[packed, r.2 as usize]);
+            s[5].extend(r.1.as_bytes());
+        }
+        words(&mut s[1], &[start, key_count]);
+    }
+    let key_bytes = s[2].len();
+    words(&mut s[3], &[key_bytes, rows.len(), 0]);
+    words(&mut s[6], &[u32::MAX as usize, 0]);
+    words(&mut s[9], &[0, 0]);
+    words(&mut s[11], &[0, 0]);
+    std::fs::write(path.with_extension("mmap"), image(f::PINYIN_MAGIC, &s)).unwrap();
+    path
+}
+
+#[test]
+fn mmap_grid_tail_completions_match_sqlite_with_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "ni'hao'ni'ha";
+    let path = rows_fixture(
+        dir.path(),
+        &[
+            (key, "你好你哈", 300),
+            ("ni'hao'ni'hai", "你好你海", 200),
+            ("ni'hao'ni'hao", "你好你好", 100),
+            ("ni'hao'ni'he", "你好你和", 400),
+        ],
+    );
+    let overlay = SharedUserOverlay::default();
+    let mmap = PinyinDatabase::open_with_options(&path, true, overlay.clone());
+    let sqlite = PinyinDatabase::open_with_options(&path, false, overlay.clone());
+    assert!(mmap.mmap.is_some());
+    let segments = key.split('\'').map(str::to_owned).collect::<Vec<_>>();
+    for updated in [false, true] {
+        if updated {
+            let mut data = UserOverlayData::default();
+            let table = data.pinyin.entry("tbl_4_n".into()).or_default();
+            table.deleted.insert(super::overlay::OverlayPair(
+                "ni'hao'ni'hai".into(),
+                "你好你海".into(),
+            ));
+            table.upserts.push(super::overlay::PinyinOverlayRow {
+                key: "ni'hao'ni'hao".into(),
+                jp: "nhnh".into(),
+                value: "你好你好".into(),
+                weight: 1,
+            });
+            table.upserts.push(super::overlay::PinyinOverlayRow {
+                key: "ni'hao'ni'hang".into(),
+                jp: "nhnh".into(),
+                value: "你好你行".into(),
+                weight: 500,
+            });
+            overlay.replace(data);
+        }
+        let expected = sqlite.query_grid_tail_completions(&segments, key);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|r| r.value.as_str())
+                .collect::<Vec<_>>(),
+            if updated {
+                vec!["你好你行", "你好你好"]
+            } else {
+                vec!["你好你海", "你好你好"]
+            }
+        );
+        assert_eq!(mmap.query_grid_tail_completions(&segments, key), expected);
+    }
+}
+
+#[test]
+fn mmap_predictions_reject_non_han_overlay_suffixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let overlay = SharedUserOverlay::default();
+    let mut data = UserOverlayData::default();
+    data.pinyin
+        .entry("tbl_2_n".into())
+        .or_default()
+        .upserts
+        .push(super::overlay::PinyinOverlayRow {
+            key: "ni'hao".into(),
+            jp: "nh".into(),
+            value: "你A".into(),
+            weight: 500,
+        });
+    overlay.replace(data);
+    let mmap = PinyinDatabase::open_with_options(&path, true, overlay.clone());
+    let sqlite = PinyinDatabase::open_with_options(&path, false, overlay);
+    assert_eq!(
+        mmap.query_next_words("你", "ni", 16),
+        sqlite.query_next_words("你", "ni", 16)
+    );
+}
 fn english_image() -> Vec<u8> {
     let mut s: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
     let bucket = usize::from(b'h') * 256 + usize::from(b'e');

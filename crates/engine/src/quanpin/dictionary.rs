@@ -6,6 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
+use std::path::Path;
 use std::sync::{Arc, RwLockReadGuard};
 use std::time::Duration;
 
@@ -48,6 +49,7 @@ use crate::pinyin::syllables::{
     sparse_pinyin_fallback_segments, MAX_SYLLABLE_LENGTH,
 };
 use crate::pinyin::typos::{keys_adjacent, syllable_typos, SyllableTypoKind};
+use crate::session::cancellation;
 use crate::shared_string::SharedString;
 use crate::text::{count_han_chars, last_characters};
 use crate::time::Instant;
@@ -248,6 +250,7 @@ impl Drop for RowCacheBatch<'_> {
 
 pub struct QuanpinDictionary {
     database: PinyinDatabase,
+    read_only: bool,
     paths: RuntimePaths,
     sentence_tables: SentenceNgramTables,
     typo_profile: Arc<PersonalTypoProfile>,
@@ -364,6 +367,7 @@ impl QuanpinDictionary {
         let scale = if database.mmap.is_some() { 64 } else { 1 }; // 映射可重查，收紧只读缓存。
         let mut dictionary = Self {
             database,
+            read_only,
             paths: paths.clone(),
             sentence_tables,
             typo_profile,
@@ -426,12 +430,16 @@ impl QuanpinDictionary {
             .database
             .mmap
             .as_ref()
-            .map(|_| crate::session::cancellation::Scope::phase(2));
+            .map(|_| cancellation::Scope::phase(2));
         let mut result = self.query_exact(raw, segmentation, autocorrect_types);
-        if crate::session::cancellation::cancelled() {
-            return result;
-        }
-        if fuzzy.rules != 0 && !raw.is_empty() && !crate::session::cancellation::cancelled() {
+        #[cfg(test)]
+        mmap_tests::AFTER_EXACT.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        let exact_cancelled = cancellation::cancelled();
+        if fuzzy.rules != 0 && !raw.is_empty() && !cancellation::cancelled() {
             // Fuzzy rows are merged here, not in `query_exact`, so the ordinary cache slots stay free of preference-specific rows. The split is of the request's own segmentation, not the normalised one, so a typed `lue` expands under `lue` (quanpin.md §6).
             let normalized_segments = if segmentation.is_empty() {
                 self.resolve_segments(raw, segmentation)
@@ -442,7 +450,8 @@ impl QuanpinDictionary {
             let rows = self.fuzzy_candidates(typed.as_ref(), fuzzy);
             // 同词的字面前缀不能遮住覆盖更多输入的模糊整词。
             merge_series_by_coverage(&mut result, rows);
-            promote_learned_fuzzy_rows(&mut result, &self.paths.user(USER_JOURNAL));
+            let journal = (!self.read_only).then(|| self.paths.user(USER_JOURNAL));
+            promote_learned_fuzzy_rows(&mut result, journal.as_deref().unwrap_or(Path::new("")));
             yield_stand_in_sentence_to_fuzzy_rows(&mut result);
             lead_whole_fuzzy_before_completion(&mut result, raw);
             // 按字母数重排会把多一个字母的删字纠错（shng → shang）排回字面简拼整词前面，哪怕模糊音一行也没查到；纠错在作用时把 `query_exact` 定下的先后和保座再做一遍（#9903）。
@@ -454,17 +463,14 @@ impl QuanpinDictionary {
                 lead_literal_abbreviation_phrases(&mut result, raw, self.abbreviation_kept_seat());
             }
         }
-        if self.english_mixed_candidates
-            && !raw.is_empty()
-            && !crate::session::cancellation::cancelled()
-        {
+        if self.english_mixed_candidates && !raw.is_empty() && !cancellation::cancelled() {
             self.inject_mixed_english(raw, &mut result);
         }
-        if crate::session::cancellation::cancelled() {
+        if cancellation::cancelled() && !exact_cancelled {
             self.reset_cache();
             result = self.query_exact(raw, segmentation, autocorrect_types);
         }
-        // Marking runs after every change, including the fuzzy merge, so every row the caller sees carries its mark.
+        // 即使完整纠错结果返回后才取消，也必须发布纠错来源；模糊合并同样在标记之前完成。
         mark_autocorrect_candidates(
             &mut result,
             raw,
@@ -716,7 +722,7 @@ impl QuanpinDictionary {
         let mut budget = FUZZY_PATH_BUDGET;
         let mut typed = segmentation;
         for count in (1..=segments.len()).rev() {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 break;
             }
             if budget <= 1 {
@@ -1146,26 +1152,32 @@ impl QuanpinDictionary {
         cold: ColdRows,
         project: impl FnOnce(Cow<'_, [WordItem]>, bool) -> P,
     ) -> Vec<WordItem> {
-        if self.database.mmap.is_none() {
-            return self.query_exact_full(raw, segmentation, types, cold, project);
+        if self.database.mmap.is_none() || !cancellation::is_active() {
+            return self.query_exact_full(raw, segmentation, types, cold, |_| {}, project);
         }
-        let segments = cut_pinyin_by_mode(raw, CutMode::Greedy)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        self.current_autocorrect_types = 0;
-        let pinyin = join_segments(&segments);
-        let fast = {
-            let _fast = crate::session::cancellation::Scope::phase(1);
-            self.query_series(raw, &pinyin, &segments)
-        };
-        self.current_autocorrect_types = types;
-        let _stage = crate::session::cancellation::Scope::phase(2);
-        let full =
-            self.query_exact_full(raw, segmentation, types, ColdRows::Transfer, |rows, _| {
-                rows.into_owned()
-            });
-        if crate::session::cancellation::cancelled() {
+        let mut fallback = None;
+        let _stage = cancellation::Scope::phase(2);
+        let full = self.query_exact_full(
+            raw,
+            segmentation,
+            types,
+            ColdRows::Transfer,
+            |dictionary| {
+                // 缓存未命中才启动快阶段；无取消作用域时只执行一次完整查询。
+                let segments = cut_pinyin_by_mode(raw, CutMode::Greedy)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let pinyin = join_segments(&segments);
+                dictionary.current_autocorrect_types = 0;
+                let _fast = cancellation::Scope::phase(1);
+                let fast = dictionary.query_series(raw, &pinyin, &segments);
+                dictionary.current_autocorrect_types = types;
+                fallback = Some((fast, pinyin));
+            },
+            |rows, _| rows.into_owned(),
+        );
+        if let Some((fast, pinyin)) = fallback.filter(|_| cancellation::cancelled()) {
             self.reset_cache();
             self.resolution_cache.clear();
             self.typo_edit_cache.clear();
@@ -1182,9 +1194,10 @@ impl QuanpinDictionary {
         segmentation: &str,
         types: u32,
         cold: ColdRows,
+        prepare: impl FnOnce(&mut Self),
         project: impl FnOnce(Cow<'_, [WordItem]>, bool) -> P,
     ) -> Vec<WordItem> {
-        if raw.is_empty() || crate::session::cancellation::cancelled() {
+        if raw.is_empty() || (self.database.mmap.is_none() && cancellation::cancelled()) {
             return project(Cow::Owned(Vec::new()), false).into().selected();
         }
         self.current_autocorrect_types = types;
@@ -1275,6 +1288,7 @@ impl QuanpinDictionary {
             }
         }
 
+        prepare(self);
         let segments = segments.unwrap_or_else(|| self.resolve_segments(raw, segmentation));
 
         // 候选槽失效不会改解析备忘；复用已核对的索引，避免重复哈希和完整键校验。
@@ -1286,7 +1300,7 @@ impl QuanpinDictionary {
                 .clone()
         });
 
-        if crate::session::cancellation::cancelled() {
+        if cancellation::cancelled() {
             return project(Cow::Owned(Vec::new()), false).into().selected();
         }
         // 下面每一次读词典都可能走行缓存，先确认它们还和库里一致。
@@ -1351,7 +1365,7 @@ impl QuanpinDictionary {
                         set
                     });
                 for costlier in &resolution.costlier_corrected_cuts {
-                    if crate::session::cancellation::cancelled() {
+                    if cancellation::cancelled() {
                         break;
                     }
                     let rows = self.query_costlier_cut(
@@ -1468,7 +1482,7 @@ impl QuanpinDictionary {
         }
         let mut cuts = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 break;
             }
             for typo in syllable_typos(segment) {
@@ -1577,7 +1591,7 @@ impl QuanpinDictionary {
         let raw_bytes = raw.as_bytes();
         let mut candidate_keys: Vec<(String, f64)> = Vec::new();
         for b in 0..raw_bytes.len() {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 break;
             }
             let pressed = raw_bytes[b].to_ascii_lowercase();
@@ -1756,7 +1770,7 @@ impl QuanpinDictionary {
         alternatives: &[Vec<String>],
         result: Vec<WordItem>,
     ) -> Vec<WordItem> {
-        if crate::session::cancellation::stage1() || crate::session::cancellation::cancelled() {
+        if cancellation::stage1() || cancellation::cancelled() {
             return result;
         }
         let mut result = self.merge_alternative_full(
@@ -1778,7 +1792,7 @@ impl QuanpinDictionary {
             }
         }
         for path in alternatives {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 break;
             }
             if is_literal_segmentation(raw, path) {
@@ -1858,7 +1872,7 @@ impl QuanpinDictionary {
         let mut extra_sentences: Vec<WordItem> = Vec::new();
         let mut extra_trailing_typos: Vec<WordItem> = Vec::new();
         for (cut_index, (cut, seg)) in eligible_cuts.iter().enumerate() {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 return;
             }
             let mut decoded_rows = Vec::new();
@@ -2035,7 +2049,7 @@ impl QuanpinDictionary {
         let prefix_key = series_prefix_key(segmentation, segments);
         let mut partial_segmentation = prefix_key.as_ref();
         for count in (1..=segments.len()).rev() {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 break;
             }
             if count < segments.len() {
@@ -2078,6 +2092,8 @@ impl QuanpinDictionary {
         typo_mode: SentenceTypoMode,
         mut queried_prefixes: Option<&mut HashMap<String, usize>>,
     ) -> Vec<WordItem> {
+        #[cfg(test)]
+        mmap_tests::SERIES_CALLS.with(|n| n.set(n.get() + 1));
         if segments.is_empty() {
             return self.query_single_path(raw, segmentation, segments);
         }
@@ -2086,7 +2102,7 @@ impl QuanpinDictionary {
         let prefix_key = series_prefix_key(segmentation, segments);
         let mut partial_segmentation = prefix_key.as_ref();
         for count in (1..=segments.len()).rev() {
-            if crate::session::cancellation::cancelled() {
+            if cancellation::cancelled() {
                 return result;
             }
             if count < segments.len() {
@@ -2144,7 +2160,7 @@ impl QuanpinDictionary {
             self.merge_sentences_with_mode(&mut result, raw, segmentation, segments, typo_mode);
         }
 
-        if crate::session::cancellation::cancelled() {
+        if cancellation::cancelled() {
             return result;
         }
         // 跳过的重复行仍计入原路径的稀疏门槛，不能因此额外触发读音回退。
@@ -2239,7 +2255,7 @@ impl QuanpinDictionary {
         segments: &[String],
         typo_mode: SentenceTypoMode,
     ) {
-        if crate::session::cancellation::stage1() || crate::session::cancellation::cancelled() {
+        if cancellation::stage1() || cancellation::cancelled() {
             return;
         }
         let association = self.sentence_association.clone();
@@ -2299,7 +2315,7 @@ impl QuanpinDictionary {
             segmentation
         };
         let types = self.current_autocorrect_types;
-        let typo_eligible = !crate::session::cancellation::stage1()
+        let typo_eligible = !cancellation::stage1()
             && typo_mode != SentenceTypoMode::Disabled
             && types & TYPO_EDGE_TYPES != 0
             && !raw.contains('\'');
@@ -3054,7 +3070,7 @@ fn warm_lattice_span_cache(
     let mut uncached_other: Vec<(usize, usize, u64)> = Vec::new();
     let intact = intact_pinyin_set();
     for start in 0..syllables.len() {
-        if crate::session::cancellation::cancelled() {
+        if cancellation::cancelled() {
             break;
         }
         for end in start + 1..=syllables.len().min(start + max_len) {
@@ -3215,7 +3231,7 @@ fn sentence_decode_key_with_touch(
             + touch_extra,
     );
     for (index, segment) in segments.iter().enumerate() {
-        if crate::session::cancellation::cancelled() {
+        if cancellation::cancelled() {
             break;
         }
         if index > 0 {
@@ -3286,7 +3302,7 @@ fn lattice_span_cache_key_matches(
 fn series_prefix_key<'a>(segmentation: &'a str, segments: &[String]) -> Cow<'a, str> {
     let mut remaining = segmentation;
     for (index, segment) in segments.iter().enumerate() {
-        if crate::session::cancellation::cancelled() {
+        if cancellation::cancelled() {
             break;
         }
         if index != 0 {
@@ -4105,3 +4121,7 @@ fn audit_long_tail_preserves_complete_syllable_boundaries() {
         result.segmentation
     );
 }
+
+#[cfg(test)]
+#[path = "dictionary/mmap_tests.rs"]
+mod mmap_tests;

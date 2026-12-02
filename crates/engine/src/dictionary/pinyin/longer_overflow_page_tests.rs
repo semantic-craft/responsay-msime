@@ -211,3 +211,32 @@ fn huge_extra_count_only_queries_distinct_tables() {
     let expected = database.legacy_query_longer_phrases(&key, 2, 1);
     assert_eq!(database.query_longer_phrases(&key, usize::MAX, 1), expected);
 }
+
+#[test]
+fn mmap_batch_duplicate_keys_match_sql_including_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::dictionary::mmap_tests::fixture(dir.path());
+    let overlay = SharedUserOverlay::default();
+    let mapped = PinyinDatabase::open_with_options(&path, true, overlay.clone());
+    let sqlite = PinyinDatabase::open_with_options(&path, false, overlay.clone());
+    for updated in [false, true] {
+        if updated {
+            let mut data = crate::dictionary::overlay::UserOverlayData::default();
+            data.pinyin
+                .entry("tbl_2_n".into())
+                .or_default()
+                .upserts
+                .push(PinyinOverlayRow {
+                    key: "ni'hao".into(),
+                    jp: "nh".into(),
+                    value: "合成覆盖".into(),
+                    weight: 200,
+                });
+            overlay.replace(data);
+        }
+        assert_eq!(
+            mapped.batch_rows("tbl_2_n", &["ni'hao", "ni'hao"], 16),
+            sqlite.batch_rows("tbl_2_n", &["ni'hao", "ni'hao"], 16)
+        );
+    }
+}

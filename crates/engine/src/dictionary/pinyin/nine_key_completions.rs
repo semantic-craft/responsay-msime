@@ -2,8 +2,6 @@
 
 use super::*;
 
-const GRID_TAIL_COMPLETION_LIMIT: usize = 12;
-
 impl PinyinDatabase {
     pub(crate) fn query_grid_tail_completions(
         &self,
@@ -16,37 +14,12 @@ impl PinyinDatabase {
         let Some(table) = build_table_name(segments) else {
             return Vec::new();
         };
-        let upper = key_prefix_upper_bound(key);
-        if self.overlay.has_pinyin() {
-            let guard = self.overlay.read();
-            if let Some(table_overlay) = guard.pinyin.get(&table) {
-                let fetch_limit =
-                    GRID_TAIL_COMPLETION_LIMIT.saturating_add(table_overlay.deleted.len());
-                let bound = sql_limit(fetch_limit);
-                let sql = format!(
-                    "SELECT \"key\", \"value\", \"weight\" FROM \"{table}\" WHERE \"key\" > ?1 AND \"key\" < ?2 ORDER BY \"weight\" DESC LIMIT {bound}"
-                );
-                let base = self.rows(
-                    &sql,
-                    [key, upper.as_str()],
-                    query_capacity(GRID_TAIL_COMPLETION_LIMIT),
-                );
-                return merge_pinyin_overlay_rows(
-                    base,
-                    table_overlay,
-                    GRID_TAIL_COMPLETION_LIMIT,
-                    |row| row.key.as_str() > key && row.key.as_str() < upper.as_str(),
-                );
-            }
-        }
-        let bound = sql_limit(GRID_TAIL_COMPLETION_LIMIT);
-        let sql = format!(
-            "SELECT \"key\", \"value\", \"weight\" FROM \"{table}\" WHERE \"key\" > ?1 AND \"key\" < ?2 ORDER BY \"weight\" DESC LIMIT {bound}"
-        );
-        self.rows(
-            &sql,
-            [key, upper.as_str()],
-            query_capacity(GRID_TAIL_COMPLETION_LIMIT),
+        // 键只含小写字母与分隔符；追加 NUL 将公共范围查询的下界变成严格大于。
+        self.table_rows(
+            &table,
+            &format!("{key}\0"),
+            Some(&key_prefix_upper_bound(key)),
+            12,
         )
     }
 }

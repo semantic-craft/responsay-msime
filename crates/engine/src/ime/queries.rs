@@ -250,12 +250,16 @@ impl CandidateQueries {
         let merged = if let Some(mmap) = &self.mmap {
             let guard = self.overlay.read();
             let quick = &guard.quick;
-            let mut rows = mmap.quick.clone();
-            rows.retain(|r| {
-                r.key == code
-                    && !quick.is_deleted(&r.key, &r.value)
-                    && !quick.has_upsert(&r.key, &r.value)
-            });
+            let mut rows: Vec<_> = mmap
+                .quick
+                .iter()
+                .filter(|r| {
+                    r.key == code
+                        && !quick.is_deleted(&r.key, &r.value)
+                        && !quick.has_upsert(&r.key, &r.value)
+                })
+                .cloned()
+                .collect();
             rows.extend(quick.upserts.iter().filter(|r| r.key == code).map(|r| {
                 crate::dictionary::DictRow {
                     key: r.key.clone(),

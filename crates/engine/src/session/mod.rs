@@ -68,6 +68,9 @@ pub(crate) mod cancellation {
             })
         })
     }
+    pub(crate) fn is_active() -> bool {
+        ACTIVE.with(|s| s.borrow().is_some())
+    }
     pub(crate) fn stage1() -> bool {
         ACTIVE.with(|s| s.borrow().as_ref().is_some_and(|(_, _, stage)| *stage == 1))
     }
@@ -863,6 +866,7 @@ impl Session {
 
     /// 从宿主高亮的候选开始结束整段组字（没有高亮时为 0），剩余片段使用各自首选；索引无效时提交原文。普通拼音中的大写片段由字面候选保留。
     pub fn finish(&mut self, first_index: usize) -> KeyResult {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.candidates_may_change();
         self.prediction.clear();
         self.input.pending_touch = None;
@@ -943,6 +947,7 @@ impl Session {
 
     /// Live Quanpin/Shuangpin autocorrect bitmask (`autocorrect_type::*`); refreshes an active composition in place.
     pub fn set_autocorrect_types(&mut self, types: u32) {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.candidates_may_change();
         self.input.set_autocorrect_types(types);
     }
@@ -1178,6 +1183,7 @@ impl Session {
 
     /// Hand over the candidates withheld from a single-letter query; whether the list grew.
     pub fn expand_initial_candidates(&mut self) -> bool {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.flush_deferred_candidates();
         self.input.committed_spans.clear();
         self.input.pending_touch = None;
@@ -1194,6 +1200,7 @@ impl Session {
 
     /// 设置前缀解码的组字光标（overlays.md §7.6）；位置限制在可编辑范围，不能越过本地模式的入口标记。`None` 回到末尾，九键组码时无操作。
     pub fn set_caret(&mut self, caret: Option<usize>) {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.candidates_may_change();
         self.prediction.clear();
         self.input.pending_touch = None;
@@ -1484,6 +1491,7 @@ impl Session {
         words: &[String],
         source: CandidateSource,
     ) -> bool {
+        let _cancel = cancellation::Scope::enter(self.cancel_token());
         self.flush_deferred_candidates();
         if self.nine_key.active() {
             return false;
