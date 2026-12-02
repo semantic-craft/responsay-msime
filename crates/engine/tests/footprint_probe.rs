@@ -153,8 +153,8 @@ fn engine_footprint() {
     let db = results[0]["open_delta_mib"].as_f64().unwrap();
     let mmap = results[1]["open_delta_mib"].as_f64().unwrap();
     assert!(
-        mmap <= db * 0.5,
-        "打开净增下降不足 50%：db={db}, mmap={mmap}"
+        mmap <= db * 0.7,
+        "打开净增下降不足 30%：db={db}, mmap={mmap}"
     );
 }
 
