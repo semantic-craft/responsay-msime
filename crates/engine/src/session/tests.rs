@@ -16498,6 +16498,78 @@ fn multi_omission_commits_all_keys_and_prefix_continuation_recalls_action() {
     assert!(session.snapshot().preedit.is_empty());
 }
 
+#[test]
+fn prefix_continuation_preserves_slot_zero_against_longer_phrase_completions() {
+    let temp = tempfile::tempdir().unwrap();
+    let dict_dir = temp.path().join("dict");
+    let user_dir = temp.path().join("user");
+    std::fs::create_dir_all(&dict_dir).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    let pinyin_db = dict_dir.join(assets::MAIN_DICTIONARY);
+    {
+        let conn = Connection::open(&pinyin_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             CREATE TABLE tbl_1_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_b VALUES('bang','b','帮',351423);
+             CREATE TABLE tbl_1_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_w VALUES('wo','w','我',26297004);
+             CREATE TABLE tbl_1_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_g VALUES('guan','g','关',230357);
+             CREATE TABLE tbl_1_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_y VALUES('yuan','y','原',300000);
+             CREATE TABLE tbl_1_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_1_c VALUES('chuang','ch','窗',50000);
+             CREATE TABLE tbl_2_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_b VALUES('bang''wo','bw','帮我',230092);
+             CREATE TABLE tbl_2_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_y VALUES('yuan''chuang','ych','原创',281603);
+             CREATE TABLE tbl_2_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_g VALUES('guan''chuang','gch','关窗',4011);
+             CREATE TABLE tbl_3_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_3_y VALUES('yuan''chuang''hu','ychh','原创户',90000000);
+             CREATE TABLE tbl_3_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_3_g VALUES('guan''chuang''hu','gchh','关窗户',90000000);",
+        )
+        .unwrap();
+    }
+
+    let paths = RuntimePaths {
+        resources: dict_dir.clone(),
+        user_data: user_dir.clone(),
+        cache: user_dir,
+        dictionaries: dict_dir,
+    };
+    let mut options = SessionOptions::new(paths);
+    options.learning = false;
+    options.personal_context = false;
+    options.autocorrect_types = crate::autocorrect_type::TRANSPOSITION
+        | crate::autocorrect_type::NEIGHBOR
+        | crate::autocorrect_type::MISSING_OR_EXTRA;
+    let mut session = Session::new(options).unwrap();
+
+    type_text(&mut session, "bangwouanchuang");
+    let prefix_idx = words(&session)
+        .iter()
+        .position(|w| w == "帮我")
+        .expect("帮我 prefix candidate present");
+    let first = session.select(prefix_idx);
+    assert_eq!(first.commit.as_deref(), Some("帮我"));
+    assert_eq!(session.snapshot().editing_text, "uanchuang");
+    let top = session.snapshot().candidates.first().cloned().expect("top");
+    assert_eq!(
+        top.word.as_ref(),
+        "关窗",
+        "longer_phrase_candidates must never steal slot 0 (#7345): {:?}",
+        words(&session)
+    );
+    assert_eq!(top.canonical_pinyin, top.pinyin);
+    let committed = session.command(Command::CommitCandidate);
+    assert_eq!(committed.commit.as_deref(), Some("关窗"));
+    assert!(session.snapshot().preedit.is_empty());
+}
+
 mod caret_suffix;
 mod grid_exact;
 mod grid_helpcode;

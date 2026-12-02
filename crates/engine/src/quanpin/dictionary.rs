@@ -110,6 +110,10 @@ const ALTERNATIVE_SEGMENTATION_SEEN_CAPACITY: usize =
 const MAX_EQUAL_COST_CORRECTED_LATTICE_CUTS: usize = AUTOCORRECT_CUT_KBEST - 1;
 /// Only the top frequency-prior equal-cost cuts run a secondary lattice typo pass; rarer tail cuts still run literal lattice decoding.
 const MAX_EQUAL_COST_CORRECTED_TYPO_CUTS: usize = 9;
+const MAX_EQUAL_COST_CORRECTED_TYPO_CUTS_LONG: usize = 5;
+const LONG_CORRECTED_TYPO_SEGMENTS: usize = 8;
+/// Positive lead margin required for a secondary lattice typo on an already-corrected cut to displace its literal sentence at slot 0.
+const CORRECTED_CUT_TYPO_LEAD_MARGIN: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SentenceTypoMode {
@@ -1299,7 +1303,9 @@ impl QuanpinDictionary {
             // 全辅音输入是简拼：字面简拼读满全部按键的多字词条排到纠错读法前面，打头的纠错候选最多退到首页最后一个座位，首位永远不让给它（#9903）。
             lead_literal_abbreviation_phrases(&mut result, raw, self.abbreviation_kept_seat());
         } else {
-            let mode = if reading_differs_beyond_umlaut_alias(raw, primary_segmentation) {
+            let mode = if !is_complete_pinyin_input(raw)
+                && reading_differs_beyond_umlaut_alias(raw, primary_segmentation)
+            {
                 SentenceTypoMode::CorrectedPrimary
             } else {
                 SentenceTypoMode::Clean
@@ -1687,10 +1693,16 @@ impl QuanpinDictionary {
         let typo_enabled = self.current_autocorrect_types & TYPO_EDGE_TYPES != 0
             && primary_segments.len() >= 3
             && !raw.contains('\'');
+        let max_typo_cuts = if primary_segments.len() >= LONG_CORRECTED_TYPO_SEGMENTS {
+            MAX_EQUAL_COST_CORRECTED_TYPO_CUTS_LONG
+        } else {
+            MAX_EQUAL_COST_CORRECTED_TYPO_CUTS
+        };
         let mut extra_sentences: Vec<WordItem> = Vec::new();
+        let mut extra_trailing_typos: Vec<WordItem> = Vec::new();
         for (cut_index, (cut, seg)) in eligible_cuts.iter().enumerate() {
             let mut decoded_rows = Vec::new();
-            let mode = if typo_enabled && cut_index < MAX_EQUAL_COST_CORRECTED_TYPO_CUTS {
+            let mode = if typo_enabled && cut_index < max_typo_cuts {
                 let mut skip_mask = 0u64;
                 for (index, (primary, alt)) in primary_segments.iter().zip(*cut).enumerate() {
                     if index < u64::BITS as usize && primary != alt {
@@ -1702,13 +1714,21 @@ impl QuanpinDictionary {
                 SentenceTypoMode::Disabled
             };
             self.merge_sentences_with_mode(&mut decoded_rows, raw, seg, cut, mode);
+            let mut saw_literal = false;
             for row in decoded_rows {
                 if row.source == CandidateSource::Generated && row.sentence_association {
-                    extra_sentences.push(row);
+                    if row.corrected_from.is_empty() {
+                        saw_literal = true;
+                        extra_sentences.push(row);
+                    } else if !saw_literal {
+                        extra_sentences.push(row);
+                    } else {
+                        extra_trailing_typos.push(row);
+                    }
                 }
             }
         }
-        if extra_sentences.is_empty() {
+        if extra_sentences.is_empty() && extra_trailing_typos.is_empty() {
             return;
         }
 
@@ -1724,27 +1744,43 @@ impl QuanpinDictionary {
             .count();
 
         let mut sentences = Vec::new();
+        let mut trailing_typos = Vec::new();
         let mut remainder = Vec::with_capacity(result.len().saturating_sub(dict_prefix_end));
+        let mut saw_primary_literal = false;
         for item in result.drain(dict_prefix_end..) {
             if item.source == CandidateSource::Generated
                 && item.sentence_association
                 && is_equal_cost_seg(&item.pinyin)
             {
-                sentences.push(item);
+                if item.corrected_from.is_empty() {
+                    saw_primary_literal = true;
+                    sentences.push(item);
+                } else if !saw_primary_literal {
+                    sentences.push(item);
+                } else {
+                    trailing_typos.push(item);
+                }
             } else {
                 remainder.push(item);
             }
         }
         sentences.extend(extra_sentences);
         sentences.sort_by_key(|item| std::cmp::Reverse(item.weight));
+        trailing_typos.extend(extra_trailing_typos);
+        trailing_typos.sort_by_key(|item| std::cmp::Reverse(item.weight));
 
-        let mut ranked = Vec::with_capacity(sentences.len());
+        let mut ranked = Vec::with_capacity(sentences.len() + trailing_typos.len());
         let mut seen_words: HashSet<SharedString> =
-            HashSet::with_capacity(dict_prefix_end + sentences.len());
+            HashSet::with_capacity(dict_prefix_end + sentences.len() + trailing_typos.len());
         for item in &result[..dict_prefix_end] {
             seen_words.insert(item.word.clone());
         }
         for item in sentences {
+            if seen_words.insert(item.word.clone()) {
+                ranked.push(item);
+            }
+        }
+        for item in trailing_typos {
             if seen_words.insert(item.word.clone()) {
                 ranked.push(item);
             }
@@ -2094,6 +2130,11 @@ impl QuanpinDictionary {
         let typo_eligible = typo_mode != SentenceTypoMode::Disabled
             && types & TYPO_EDGE_TYPES != 0
             && !raw.contains('\'');
+        let is_corrected_mode = matches!(
+            typo_mode,
+            SentenceTypoMode::CorrectedPrimary | SentenceTypoMode::CorrectedAlternative(_)
+        );
+        options.allow_request_action_prior = typo_eligible && is_corrected_mode;
         let tuning = self.touch_tuning;
         let lead_allowed = self.lead_allowed;
         let touched_slice =
@@ -2333,10 +2374,7 @@ impl QuanpinDictionary {
             && result.first().is_some_and(|literal| {
                 quanpin_neighbor_slip_leads(&self.database, segments, literal, &typo, touch_backed)
             });
-        let corrected_cut_leads = matches!(
-            typo_mode,
-            SentenceTypoMode::CorrectedPrimary | SentenceTypoMode::CorrectedAlternative(_)
-        );
+        let corrected_cut_leads = is_corrected_mode && typo.leads(CORRECTED_CUT_TYPO_LEAD_MARGIN);
         if confident || neighbor_slip_leads {
             at = 0;
         } else if !corrected_cut_leads && !typo.leads(options.typo_lead_margin) {
@@ -2899,11 +2937,14 @@ fn warm_lattice_span_cache(
     }
     if !uncached_complete.is_empty() {
         let has_shared_table = uncached_complete.len() >= 2
-            && uncached_complete.iter().enumerate().any(|(i, (_, _, _, t, _))| {
-                uncached_complete[i + 1..]
-                    .iter()
-                    .any(|(_, _, _, other, _)| other == t)
-            });
+            && uncached_complete
+                .iter()
+                .enumerate()
+                .any(|(i, (_, _, _, t, _))| {
+                    uncached_complete[i + 1..]
+                        .iter()
+                        .any(|(_, _, _, other, _)| other == t)
+                });
         if has_shared_table {
             let mut keys_by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
             for (_, _, _, table, norm_key) in &uncached_complete {

@@ -312,6 +312,12 @@ fn real_lexicon_multi_omission_blind_recall_and_clean_guards() {
         ("shiji", "实际"),
         ("senlin", "森林"),
         ("wogangdaodixia", "我刚到地下"),
+        ("jideshouxin", "记得手心"),
+        ("bangwogaizhang", "帮我盖章"),
+        ("bangwojiaoshui", "帮我浇水"),
+        ("bangwogaihao", "帮我改好"),
+        ("jidehuanji", "记得换季"),
+        ("bangwofaqi", "帮我发起"),
     ] {
         let words = top_candidates(&mut session, input, 5);
         assert_eq!(

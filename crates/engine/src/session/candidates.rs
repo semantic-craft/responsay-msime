@@ -51,10 +51,15 @@ fn rerank_in_composition_continuation(prefix_word: &str, rows: &mut [WordItem]) 
     let Some(first) = rows.first() else {
         return;
     };
-    if prefix_word.is_empty() || first.corrected_from.is_empty() || !first.source.is_dictionary() {
+    if prefix_word.is_empty()
+        || first.corrected_from.is_empty()
+        || !first.source.is_dictionary()
+        || first.canonical_pinyin != first.pinyin
+    {
         return;
     }
     let corrected_from = first.corrected_from.clone();
+    let first_syllables = first.pinyin.split('\'').count();
     let bucket_end = rows
         .iter()
         .take_while(|item| item.source.is_dictionary() && item.corrected_from == corrected_from)
@@ -62,20 +67,37 @@ fn rerank_in_composition_continuation(prefix_word: &str, rows: &mut [WordItem]) 
     if bucket_end < 2 {
         return;
     }
+    let is_exact_full = |item: &WordItem| {
+        item.canonical_pinyin == item.pinyin && item.pinyin.split('\'').count() == first_syllables
+    };
     let bucket = &mut rows[..bucket_end];
-    if !bucket
-        .iter()
-        .any(|item| colloquial_continuation_bonus(prefix_word, &item.word) > 0.0)
+    let exact_count = bucket.iter().filter(|item| is_exact_full(item)).count();
+    if exact_count < 2
+        || !bucket.iter().any(|item| {
+            is_exact_full(item) && colloquial_continuation_bonus(prefix_word, &item.word) > 0.0
+        })
     {
         return;
     }
-    bucket.sort_by(|left, right| {
+    let mut exact = Vec::with_capacity(exact_count);
+    let mut rest = Vec::with_capacity(bucket_end - exact_count);
+    for item in bucket.iter().cloned() {
+        if is_exact_full(&item) {
+            exact.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    exact.sort_by(|left, right| {
         let score = |item: &WordItem| {
             (item.weight.max(1) as f64).ln()
                 + colloquial_continuation_bonus(prefix_word, &item.word)
         };
         score(right).total_cmp(&score(left))
     });
+    for (slot, item) in bucket.iter_mut().zip(exact.into_iter().chain(rest)) {
+        *slot = item;
+    }
 }
 
 pub(super) fn clone_candidate_rows(source: &[WordItem], destination: &mut Vec<WordItem>) {

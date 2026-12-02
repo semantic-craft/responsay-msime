@@ -2284,5 +2284,127 @@ fn autocorrect_kbest_retains_tenth_ranked_dropped_initial_target() {
     );
 }
 
+#[test]
+fn clean_aio_complete_pinyin_stays_in_clean_typo_mode() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("zhe", "这", 500_000)
+        .insert("lai", "来", 300_000)
+        .insert("o", "哦", 50_000)
+        .insert("liao", "聊", 50_000)
+        .insert("kan", "看", 400_000)
+        .insert("lan", "蓝", 400_000)
+        .insert("zhe'liao", "这聊", 10_000)
+        .insert("kan'kan", "看看", 5_000)
+        .insert("lan'kan", "蓝看", 5_000_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+    let rows = dictionary.query("zhelaiokankan", "", ALL_FOUR, NO_FUZZY);
+    assert_ne!(
+        rows.first().map(|item| item.word.as_str()),
+        Some("这聊蓝看"),
+        "complete pinyin zhelaiokankan must stay in clean typo mode and not let a moderate typo lead: {:?}",
+        words(&rows)
+    );
+}
+
+#[test]
+fn already_corrected_cut_marginal_typo_below_lead_margin_does_not_hijack_slot_zero() {
+    let fixture = Fixture::new();
+    // shagn -> shang is a prefix correction; on the clean tail tan'wu vs tian'wu,
+    // tian'wu beats tan'wu by only ~0.4 nats after the 0.125 deletion penalty (3.0 nats):
+    // ln(300_000 / 10_000) = 3.40 -> net +0.40 nats (< CORRECTED_CUT_TYPO_LEAD_MARGIN).
+    fixture
+        .insert("shang", "上", 1_000_000)
+        .insert("wu", "午", 500_000)
+        .insert("shang'wu", "上午", 500_000)
+        .insert("tan", "探", 50_000)
+        .insert("tian", "天", 50_000)
+        .insert("tan'wu", "贪污", 10_000)
+        .insert("tian'wu", "天物", 300_000)
+        // Also test marginal typo on an equal-cost alternative cut (`bang'wo'guan'chang`):
+        // net gain ln(1_000_000 / 35_000) - 3.0 = 3.35 - 3.0 = +0.35 nats (< lead margin).
+        .insert("bang", "帮", 300_000)
+        .insert("wo", "我", 1_000_000)
+        .insert("bang'wo", "帮我", 500_000)
+        .insert("yuan", "元", 50_000)
+        .insert("guan", "关", 50_000)
+        .insert("dan", "蛋", 50_000)
+        .insert("dian", "点", 50_000)
+        .insert("yuan'dan", "元旦", 10_000)
+        .insert("guan'dan", "掼蛋", 35_000)
+        .insert("guan'dian", "观点", 1_000_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+
+    let primary = dictionary.query("shagnwutanwu", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        primary.first().map(|item| item.word.as_str()),
+        Some("上午贪污"),
+        "marginal +0.4 nat typo on corrected primary cut must not hijack slot 0: {:?}",
+        words(&primary)
+    );
+
+    let equal_cost = dictionary.query("bangwouandan", "", ALL_FOUR, NO_FUZZY);
+    assert_eq!(
+        equal_cost.first().map(|item| item.word.as_str()),
+        Some("帮我掼蛋"),
+        "marginal +0.35 nat typo on equal-cost alternative cut must not hijack slot 0: {:?}",
+        words(&equal_cost)
+    );
+}
+
+#[test]
+fn clean_request_helper_homophones_do_not_receive_request_action_prior() {
+    let fixture = Fixture::new();
+    fixture
+        .insert("ji", "记", 300_000)
+        .insert("de", "得", 300_000)
+        .insert("ji'de", "记得", 500_000)
+        .insert("shou", "守", 100_000)
+        .insert("xin", "信", 100_000)
+        .insert("shou'xin", "守信", 50_000)
+        .insert("shou'xin", "收信", 5_000)
+        .insert("bang", "帮", 300_000)
+        .insert("wo", "我", 1_000_000)
+        .insert("bang'wo", "帮我", 500_000)
+        .insert("gai", "盖", 100_000)
+        .insert("zhang", "章", 100_000)
+        .insert("gai'zhang", "盖章", 50_000)
+        .insert("gai'zhang", "改账", 5_000)
+        .insert("jiao", "交", 100_000)
+        .insert("shui", "税", 100_000)
+        .insert("jiao'shui", "交税", 50_000)
+        .insert("jiao'shui", "浇水", 5_000)
+        .insert("hao", "好", 100_000)
+        .insert("gai'hao", "改好", 50_000)
+        .insert("gai'hao", "改号", 5_000)
+        .insert("huan", "换", 100_000)
+        .insert("huan'ji", "换季", 50_000)
+        .insert("huan'ji", "换机", 5_000)
+        .insert("fa", "发", 100_000)
+        .insert("qi", "起", 100_000)
+        .insert("fa'qi", "发起", 50_000)
+        .insert("fa'qi", "发气", 5_000);
+
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+    for (raw, expected) in [
+        ("jideshouxin", "记得守信"),
+        ("bangwogaizhang", "帮我盖章"),
+        ("bangwojiaoshui", "帮我交税"),
+        ("bangwogaihao", "帮我改好"),
+        ("jidehuanji", "记得换季"),
+        ("bangwofaqi", "帮我发起"),
+    ] {
+        let rows = dictionary.query(raw, "", ALL_FOUR, NO_FUZZY);
+        assert_eq!(
+            rows.first().map(|item| item.word.as_str()),
+            Some(expected),
+            "clean homophone {raw} must stay {expected}: {:?}",
+            words(&rows)
+        );
+    }
+}
+
 #[path = "path_page_compaction_tests.rs"]
 mod path_page_compaction_tests;
