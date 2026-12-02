@@ -101,8 +101,10 @@ impl InputSession {
         let row = rows.into_iter().find(|row| {
             !row.pinyin.is_empty()
                 && (row.source.is_dictionary()
-                    || (row.source == CandidateSource::Generated
-                        && !row.canonical_pinyin.is_empty()))
+                    || (matches!(
+                        row.source,
+                        CandidateSource::Generated | CandidateSource::Collocation
+                    ) && !row.canonical_pinyin.is_empty()))
                 && self.selection_completes_request(&request, row)
         });
         self.caret_edit.prefix_input = prefix_with_cases.to_owned();

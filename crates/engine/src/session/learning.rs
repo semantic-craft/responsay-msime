@@ -404,8 +404,10 @@ impl InputSession {
 
     /// input_session_composition.cpp:602-627.
     pub(super) fn learn_accepted_typos(&self, selected: &WordItem) -> Option<String> {
-        if selected.source != CandidateSource::Generated
-            || !selected.sentence_association
+        if !matches!(
+            selected.source,
+            CandidateSource::Generated | CandidateSource::Collocation
+        ) || !selected.sentence_association
             || selected.corrected_from.is_empty()
             || !self.scheme().supports_autocorrect()
         {
