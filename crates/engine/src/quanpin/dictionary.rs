@@ -1570,7 +1570,7 @@ impl QuanpinDictionary {
                 Some(&paths.resource(crate::assets::TRANSLATIONS)),
                 Some(&paths.user(crate::assets::LEARNED_GLOSSES)),
                 overlay.clone(),
-                self.database.mmap.is_some(),
+                self.database.is_read_only(),
             )
         });
         let options = self.sentence_tables.options(self.sentence_alternatives);

@@ -2688,19 +2688,27 @@ impl NineKeySession {
         words
     }
 
-    /// `msime-english.db` is optional; a missing file means no English rows and is looked for again on the next refresh (NK:179-186).
+    /// 英文词库可选，缺失时下一次刷新再查（NK:179-186）。
     fn open_english(&mut self) -> Option<&EnglishDictionary> {
         if self.english.is_none() {
             let path = self.paths.dictionary(assets::ENGLISH_DICTIONARY);
-            if !path.exists() && !self.overlay.has_english() {
+            if !path.exists()
+                && !(self.read_only_dictionaries && path.with_extension("mmap").is_file())
+                && !self.overlay.has_english()
+            {
                 return None;
             }
-            self.english = Some(EnglishDictionary::open_with_overlay(
+            let english = EnglishDictionary::open_with_options(
                 &path,
                 None,
                 None,
                 self.overlay.clone(),
-            ));
+                self.read_only_dictionaries,
+            );
+            if self.read_only_dictionaries && !english.ready() {
+                return None;
+            }
+            self.english = Some(english);
         }
         self.english.as_ref()
     }

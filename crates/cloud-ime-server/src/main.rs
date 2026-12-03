@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
 };
 use lru::LruCache;
-use msime_engine::{Command, RuntimePaths, SchemeSet, SchemeType, Session, SessionOptions};
+use msime_engine::{assets, Command, RuntimePaths, SchemeSet, SchemeType, Session, SessionOptions};
 use protocol::{Answer, Candidate, Health, Query};
 use std::{
     collections::HashSet,
@@ -310,10 +310,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("invalid timeout configuration".into());
     }
     let app = tokio::task::spawn_blocking(move || {
-        for name in ["msime-pinyin.db", "msime-english.db"] {
-            if !lexicon.join(name).is_file() {
-                return Err("missing lexicon".into());
-            }
+        if !has_lexicon(&lexicon) {
+            return Err("missing lexicon".into());
         }
         let paths = RuntimePaths {
             resources: lexicon.clone(),
@@ -394,4 +392,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("listening {}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+fn has_lexicon(lexicon: &Path) -> bool {
+    [assets::MAIN_DICTIONARY, assets::ENGLISH_DICTIONARY]
+        .into_iter()
+        .all(|name| {
+            let path = lexicon.join(name);
+            path.with_extension("mmap").is_file() || path.is_file()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_lexicon;
+    use std::fs::{create_dir, write};
+
+    #[test]
+    fn lexicon_accepts_mmap_sqlite_and_mixed_formats() {
+        for pinyin in ["msime-pinyin.mmap", "msime-pinyin.db"] {
+            for english in ["msime-english.mmap", "msime-english.db"] {
+                let lexicon = tempfile::tempdir().unwrap();
+                write(lexicon.path().join(pinyin), []).unwrap();
+                assert!(!has_lexicon(lexicon.path()));
+                create_dir(lexicon.path().join(english)).unwrap();
+                assert!(!has_lexicon(lexicon.path()));
+                std::fs::remove_dir(lexicon.path().join(english)).unwrap();
+                write(lexicon.path().join(english), []).unwrap();
+                assert!(has_lexicon(lexicon.path()), "{pinyin} + {english}");
+            }
+        }
+    }
 }

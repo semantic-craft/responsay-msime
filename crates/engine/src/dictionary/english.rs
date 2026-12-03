@@ -328,6 +328,12 @@ impl EnglishDictionary {
         if !is_lower_ascii_word(prefix) || pattern.is_empty() || limit == 0 {
             return;
         }
+        if let Some(mmap) = &self.mmap {
+            if let Some(rows) = self.mmap_keypad_rows(mmap, prefix, pattern, limit, Some(typed)) {
+                append_keypad_ranked(&rows, typed, limit, candidates, capacity);
+            }
+            return;
+        }
         let upper_bound = prefix_upper_bound(prefix);
         if self.overlay.has_english() {
             let guard = self.overlay.read();
@@ -430,6 +436,9 @@ impl EnglishDictionary {
         if !is_lower_ascii_word(prefix) || pattern.is_empty() {
             return None;
         }
+        if let Some(mmap) = &self.mmap {
+            return self.mmap_keypad_rows(mmap, prefix, pattern, limit, None);
+        }
         let upper_bound = prefix_upper_bound(prefix);
         if self.overlay.has_english() {
             let guard = self.overlay.read();
@@ -527,6 +536,62 @@ impl EnglishDictionary {
             });
         }
         Some(result)
+    }
+
+    fn mmap_keypad_rows(
+        &self,
+        mmap: &super::english_mmap::MmapEnglishStore,
+        prefix: &str,
+        pattern: &str,
+        limit: usize,
+        typed: Option<usize>,
+    ) -> Option<Vec<KeypadRow>> {
+        let guard = self.overlay.read();
+        let english = &guard.english;
+        let base = mmap.prefix_rows(prefix).filter(|&(word, display, _)| {
+            !english.is_deleted(word, display) && !english.has_upsert(word, display)
+        });
+        let upserts = english.upserts.iter().filter_map(|row| {
+            let word = row.word.as_str();
+            (word.starts_with(prefix) && word.bytes().all(|byte| byte.is_ascii_alphabetic()))
+                .then_some((word, row.display.as_str(), row.weight))
+        });
+        let scan_limit = typed.map_or_else(|| limit.saturating_add(1), |_| usize::MAX);
+        let mut rows: Vec<_> = base
+            .chain(upserts)
+            .filter(|(word, _, _)| ascii_glob_matches(pattern.as_bytes(), word.as_bytes()))
+            .take(scan_limit)
+            .collect();
+        let rank = |&(word, display, weight): &(&str, &str, i64)| {
+            (
+                !(typed == Some(display.len()) && weight > 0),
+                std::cmp::Reverse(weight),
+                display.len(),
+                word != prefix,
+                word.len(),
+            )
+        };
+        // 组码过滤和合并覆盖词条后才截断，避免较重的错码词挤掉匹配项。
+        let compare = |left: &(&str, &str, i64), right: &(&str, &str, i64)| {
+            rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
+        };
+        if rows.len() > limit {
+            typed?;
+            rows.select_nth_unstable_by(limit, compare);
+            rows.truncate(limit);
+        }
+        rows.sort_unstable_by(compare);
+        Some(
+            rows.into_iter()
+                .map(|(word, display, weight)| KeypadRow {
+                    word: word.to_owned(),
+                    display: display.to_owned(),
+                    weight,
+                    display_bytes: display.len(),
+                    positive: weight > 0,
+                })
+                .collect(),
+        )
     }
 
     /// Custom sidecar, then `en_zh_glosses`, then the learned store; exact key, English not lowercased. Empty when none has it.

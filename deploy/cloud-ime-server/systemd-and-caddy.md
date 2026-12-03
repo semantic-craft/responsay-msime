@@ -4,7 +4,7 @@
 
 ## 构建与配置
 
-在构建机执行 `cargo build --release -p cloud-ime-server`，将对应 Linux 架构的二进制交给操作者。服务账户使用预先创建的无登录账户 `cloud-ime`，二进制放 `/opt/cloud-ime/bin/cloud-ime-server`。只读词库放 `/opt/cloud-ime/lexicon/`：必须有 `msime-pinyin.db`、`msime-english.db`；推荐同时提供 `msime-bigram.bin`、`msime-trigram.bin`。可选 `sentence-model.safetensors` 由引擎启用 `SentenceModel` 重排；服务不调用远程大模型。
+在构建机执行 `cargo build --release -p cloud-ime-server`，将对应 Linux 架构的二进制交给操作者。服务账户使用预先创建的无登录账户 `cloud-ime`，二进制放 `/opt/cloud-ime/bin/cloud-ime-server`。在 `/opt/cloud-ime/lexicon/` 放入拼音词库（`msime-pinyin.mmap` 或 `msime-pinyin.db`）和英文词库（`msime-english.mmap` 或 `msime-english.db`）。推荐同时提供 `msime-bigram.bin` 和 `msime-trigram.bin`。可选 `sentence-model.safetensors` 由引擎启用 `SentenceModel` 重排；服务不调用远程大模型。
 
 先创建 `/etc/cloud-ime` 目录（`0750`、`root:cloud-ime`），再创建 `/etc/cloud-ime/server.env`（`root:root`、`0600`），使用原生安全输入设置非空 `CLOUD_IME_BEARER_TOKEN`，不要把真实值粘贴进命令历史、PR 或日志。此文件还可配置：
 

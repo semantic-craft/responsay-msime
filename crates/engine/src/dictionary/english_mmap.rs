@@ -76,8 +76,26 @@ impl MmapEnglishStore {
         Ok((word, display, weight))
     }
     pub(super) fn prefix(&self, prefix: &str) -> Vec<(String, String, i64)> {
+        self.prefix_rows(prefix)
+            .map(|(word, display, weight)| (word.to_owned(), display.to_owned(), weight))
+            .collect()
+    }
+
+    pub(super) fn prefix_rows<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str, i64)> + 'a {
+        let range = self.prefix_range(prefix).unwrap_or(0..0);
+        range.filter_map(move |i| {
+            let (word, display, weight) = self.record(i).ok()?;
+            word.starts_with(prefix)
+                .then_some((word, display, weight as i64))
+        })
+    }
+
+    fn prefix_range(&self, prefix: &str) -> Option<std::ops::Range<usize>> {
         if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
-            return Vec::new();
+            return None;
         }
         let m = &self.image;
         let b = usize::from(prefix.as_bytes()[0]) * 256;
@@ -87,15 +105,6 @@ impl MmapEnglishStore {
             let b = b + usize::from(prefix.as_bytes()[1]);
             (m.w(0, b * 8), m.w(0, b * 8 + 4))
         };
-        let Some(range) = bounded_range(a, z, m.s(3).len() / 16) else {
-            return Vec::new();
-        };
-        range
-            .filter_map(|i| {
-                let (w, d, n) = self.record(i).ok()?;
-                w.starts_with(prefix)
-                    .then(|| (w.to_owned(), d.to_owned(), n as i64))
-            })
-            .collect()
+        bounded_range(a, z, m.s(3).len() / 16)
     }
 }

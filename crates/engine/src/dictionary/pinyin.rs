@@ -106,6 +106,10 @@ impl PinyinDatabase {
         self.mmap.is_some() || self.connection.is_some() || self.overlay.has_pinyin()
     }
 
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// 这个词库的粗俗词表：带 `sentence_excluded` 表时用它，否则（没打开、旧词库没有这张表、表读不出来）用编进引擎的表，见 `lattice::offensive`。
     pub(crate) fn offensive_words(&self) -> crate::lattice::offensive::OffensiveWords {
         if let Some(mmap) = &self.mmap {
