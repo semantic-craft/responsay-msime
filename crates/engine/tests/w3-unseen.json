@@ -1,0 +1,164 @@
+[
+  {
+    "id": "clean-0",
+    "input": "woxiangheshui",
+    "expected": "我想喝水",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-0",
+    "input": "woxianheshui",
+    "expected": "我想喝水",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-1",
+    "input": "womenqushuijiao",
+    "expected": "我们去睡觉",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-1",
+    "input": "womenquhuijiao",
+    "expected": "我们去睡觉",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-2",
+    "input": "mingtiankaihui",
+    "expected": "明天开会",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-2",
+    "input": "mingtiakaihui",
+    "expected": "明天开会",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-3",
+    "input": "wanshangchifan",
+    "expected": "晚上吃饭",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-3",
+    "input": "wanshanchifan",
+    "expected": "晚上吃饭",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-4",
+    "input": "keyibangwokaimenma",
+    "expected": "可以帮我开门吗",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-4",
+    "input": "keyibangwkaimenma",
+    "expected": "可以帮我开门吗",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-5",
+    "input": "nixianzaiyoushijianma",
+    "expected": "你现在有时间吗",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-5",
+    "input": "nixianzaiyushijianma",
+    "expected": "你现在有时间吗",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-6",
+    "input": "zhegewentibuda",
+    "expected": "这个问题不大",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-6",
+    "input": "zhegewetibuda",
+    "expected": "这个问题不大",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-7",
+    "input": "zhoumoyiqiqusanbuba",
+    "expected": "周末一起去散步吧",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-7",
+    "input": "zhoumoyiqqusanbuba",
+    "expected": "周末一起去散步吧",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-8",
+    "input": "qingbangwodakaichuanghu",
+    "expected": "请帮我打开窗户",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-8",
+    "input": "qingbangwodkaichuanghu",
+    "expected": "请帮我打开窗户",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-9",
+    "input": "jintiantianqizhenhao",
+    "expected": "今天天气真好",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-9",
+    "input": "jintiantiaqizhenhao",
+    "expected": "今天天气真好",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-10",
+    "input": "xiabanyiqihuijia",
+    "expected": "下班一起回家",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-10",
+    "input": "xiabanyiihuijia",
+    "expected": "下班一起回家",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "clean-11",
+    "input": "womenmingtianzaishuo",
+    "expected": "我们明天再说",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "omission-11",
+    "input": "womenmingtanzaishuo",
+    "expected": "我们明天再说",
+    "category": "unseen_omission"
+  },
+  {
+    "id": "jushi",
+    "input": "jushi",
+    "expected": "居室",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "dushi",
+    "input": "dushi",
+    "expected": "都市",
+    "category": "unseen_clean"
+  },
+  {
+    "id": "yuxi",
+    "input": "yuxi",
+    "expected": "预习",
+    "category": "unseen_clean"
+  }
+]

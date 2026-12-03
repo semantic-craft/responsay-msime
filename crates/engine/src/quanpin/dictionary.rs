@@ -426,6 +426,17 @@ impl QuanpinDictionary {
         autocorrect_types: u32,
         fuzzy: FuzzyPinyinOptions,
     ) -> Vec<WordItem> {
+        self.query_with_local_mlp(raw, segmentation, autocorrect_types, fuzzy, true)
+    }
+
+    fn query_with_local_mlp(
+        &mut self,
+        raw: &str,
+        segmentation: &str,
+        autocorrect_types: u32,
+        fuzzy: FuzzyPinyinOptions,
+        local_mlp: bool,
+    ) -> Vec<WordItem> {
         let _stage = self
             .database
             .mmap
@@ -470,6 +481,14 @@ impl QuanpinDictionary {
             self.reset_cache();
             result = self.query_exact(raw, segmentation, autocorrect_types);
         }
+        if local_mlp && !cancellation::stage1() && !cancellation::cancelled() {
+            let options = self.sentence_tables.options(self.sentence_alternatives);
+            if let Some(pick) =
+                crate::ordering::local_mlp_pick(&result, raw, &self.rescoring_context, &options)
+            {
+                result[..=pick].rotate_right(1);
+            }
+        }
         // 即使完整纠错结果返回后才取消，也必须发布纠错来源；模糊合并同样在标记之前完成。
         mark_autocorrect_candidates(
             &mut result,
@@ -490,7 +509,7 @@ impl QuanpinDictionary {
     ) -> Vec<WordItem> {
         if fuzzy.rules != 0 {
             // 模糊合并的去重和站位必须先完成，避免被筛掉的词让另一条同文行复活。
-            let mut rows = self.query(raw, segmentation, 0, fuzzy);
+            let mut rows = self.query_with_local_mlp(raw, segmentation, 0, fuzzy, false);
             rows.retain(|row| keep(row, false));
             return rows;
         }

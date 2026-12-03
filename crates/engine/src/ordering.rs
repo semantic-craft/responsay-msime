@@ -6,6 +6,73 @@
 
 use crate::SchemeType;
 
+/// 仅供全拼 Stage-2：保留字典整词、固定行和触点确认结果，只比较等长整句。
+pub(crate) fn local_mlp_pick(
+    rows: &[crate::WordItem],
+    raw: &str,
+    context: &str,
+    options: &crate::lattice::decode::LatticeOptions<'_>,
+) -> Option<usize> {
+    use crate::{lattice::mlp_head::MlpHead, session::cancellation};
+    #[cfg(test)]
+    crate::lattice::mlp_head::tests::PICKS.with(|calls| calls.set(calls.get() + 1));
+    let head = rows.first()?;
+    if !cancellation::stage2()
+        || cancellation::cancelled()
+        || head.source != crate::CandidateSource::Generated
+        || rows.iter().take(24).any(|row| row.fixed_position != 0)
+        || head.touch_supported
+        || head.fuzzy
+    {
+        return None;
+    }
+    let bigram = options.bigram.as_deref()?;
+    let features = MlpHead::features(head, raw, context, bigram, options.trigram.as_deref())?;
+    let baseline = MlpHead::score(&features)?;
+    let mut best = baseline;
+    let mut pick = None;
+    let length = head.word.chars().count();
+    for (i, row) in rows.iter().enumerate().take(24).skip(1) {
+        if cancellation::cancelled() {
+            return None;
+        }
+        if row.source != crate::CandidateSource::Generated
+            || row.fixed_position != 0
+            || row.fuzzy
+            || row.word.chars().count() != length
+            || !row
+                .word
+                .bytes()
+                .filter(u8::is_ascii)
+                .eq(head.word.bytes().filter(u8::is_ascii))
+        {
+            continue;
+        }
+        // 字面输入能读通时，只开放一次漏键挑战；换字、多次编辑和删键仍沿用原有保护。
+        if !head.canonical_pinyin.is_empty()
+            && !MlpHead::single_omission(raw, &row.canonical_pinyin)
+        {
+            continue;
+        }
+        let Some(features) =
+            MlpHead::features(row, raw, context, bigram, options.trigram.as_deref())
+        else {
+            continue;
+        };
+        let score = MlpHead::score(&features)?;
+        // 至少两个 Q4 台阶的优势才越过当前首选；分数相同保留原顺序。
+        if score > baseline + 0.125 && score > best {
+            best = score;
+            pick = Some(i);
+        }
+    }
+    if cancellation::cancelled() {
+        None
+    } else {
+        pick
+    }
+}
+
 pub use chinese_ime_lm::{CandidateFacts, Reranker, SentenceModel, DICTIONARY_SOURCES};
 
 /// 引擎拼整句时给句子前缀打分的模型：给上文和一批文字，返回各自的逐字平均自然对数概率，顺序同 `candidates`，打不了分时返回空表。可以从任何线程调用，实现自己加锁。

@@ -4,6 +4,7 @@ mod cxx_sort;
 pub mod decode;
 pub mod merge;
 pub mod mixed_english;
+pub(crate) mod mlp_head;
 pub mod neural;
 pub mod ngram;
 pub mod octagram;

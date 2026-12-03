@@ -71,6 +71,9 @@ pub(crate) mod cancellation {
     pub(crate) fn is_active() -> bool {
         ACTIVE.with(|s| s.borrow().is_some())
     }
+    pub(crate) fn stage2() -> bool {
+        ACTIVE.with(|s| s.borrow().as_ref().is_some_and(|(_, _, stage)| *stage == 2))
+    }
     pub(crate) fn stage1() -> bool {
         ACTIVE.with(|s| s.borrow().as_ref().is_some_and(|(_, _, stage)| *stage == 1))
     }
