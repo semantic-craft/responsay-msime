@@ -1108,11 +1108,12 @@ impl ShuangpinDictionary {
         let paths = &self.paths;
         let overlay = &self.overlay;
         let english_dict = self.english_dictionary.get_or_insert_with(|| {
-            EnglishDictionary::open_with_overlay(
+            EnglishDictionary::open_with_options(
                 &paths.dictionary(assets::ENGLISH_DICTIONARY),
                 Some(&paths.resource(assets::TRANSLATIONS)),
                 Some(&paths.user(assets::LEARNED_GLOSSES)),
                 overlay.clone(),
+                self.database.is_read_only(),
             )
         });
         let options = self.sentence_tables.options(self.sentence_alternatives);

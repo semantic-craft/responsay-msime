@@ -2013,10 +2013,11 @@ impl InputSession {
         &self.journal_path
     }
 
-    /// 回车能不能学英文词。不要求 `msime-english.db` 的方案集合（[`crate::SchemeSet::requires_english_dictionary`]）在资源目录没带它时准备出的代次里没有它：这时英文行查不到，回车也不学词，免得学词时的建表把一个空库建进代次里（下一个代次不会有它，学到的词只剩日志里那一行）。要求它的集合照旧：准备代次保证它在，没经过准备的目录里缺了它就由学词时建出来。
+    /// 只读词库允许原样上屏。可写布局只在方案要求英文库或已有英文库时学词，避免在不含可选英文库的代次里补建空库。
     pub(super) fn can_learn_english_words(&self) -> bool {
-        self.engine.enabled_schemes().requires_english_dictionary()
-            || self.paths.dictionary(assets::ENGLISH_DICTIONARY).is_file()
+        !self.read_only_dictionaries
+            && (self.engine.enabled_schemes().requires_english_dictionary()
+                || self.paths.dictionary(assets::ENGLISH_DICTIONARY).is_file())
     }
 
     /// The live scheme, which is Japanese during temporary Japanese.

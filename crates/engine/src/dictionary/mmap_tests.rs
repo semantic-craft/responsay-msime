@@ -215,6 +215,10 @@ fn mmap_predictions_reject_non_han_overlay_suffixes() {
     );
 }
 fn english_image() -> Vec<u8> {
+    english_image_with_weight(100)
+}
+
+fn english_image_with_weight(hello_weight: u64) -> Vec<u8> {
     let mut s: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
     let bucket = usize::from(b'h') * 256 + usize::from(b'e');
     for b in 0..65536 {
@@ -225,11 +229,215 @@ fn english_image() -> Vec<u8> {
     }
     s[1] = b"hellohelp".to_vec();
     words(&mut s[3], &[5, 133]);
-    s[3].extend(100u64.to_le_bytes());
+    s[3].extend(hello_weight.to_le_bytes());
     words(&mut s[3], &[(5 << 8) | 4, (5 << 8) | 132]);
     s[3].extend(90u64.to_le_bytes());
     image(f::ENGLISH_MAGIC, &s)
 }
+
+fn mmap_only_options(root: &std::path::Path, english: &[u8]) -> crate::SessionOptions {
+    use crate::{assets, RuntimePaths, SchemeSet, SchemeType, SessionOptions};
+
+    let pinyin = pinyin_image();
+    for (name, bytes) in [
+        (assets::MAIN_DICTIONARY, pinyin.as_slice()),
+        (assets::ENGLISH_DICTIONARY, english),
+    ] {
+        std::fs::write(root.join(name).with_extension("mmap"), bytes).unwrap();
+    }
+    let mut options = SessionOptions::new(RuntimePaths {
+        resources: root.join("resources"),
+        dictionaries: root.to_owned(),
+        user_data: root.join("user"),
+        cache: root.join("cache"),
+    });
+    options.scheme = SchemeType::Quanpin;
+    options.enabled_schemes = SchemeSet::of(&[SchemeType::Quanpin]);
+    options.learning = false;
+    options.personal_context = false;
+    options.english.mixed_candidates = true;
+    options.next_word_prediction = true;
+    options.learn_typed_spellings_on_enter = true;
+    options
+}
+
+fn assert_only_mmaps(root: &std::path::Path) {
+    let mut names: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["msime-english.mmap", "msime-pinyin.mmap"]);
+}
+
+#[test]
+fn mmap_only_session_decodes_and_predicts_across_key_grids() {
+    use crate::{CandidateSource, Command, KeyGrid, Session};
+
+    fn type_text(session: &mut Session, grid: Option<KeyGrid>, text: &str) {
+        for byte in text.bytes() {
+            let result = match grid {
+                Some(KeyGrid::NineKey) => {
+                    session.character(KeyGrid::NineKey.code_of(byte).unwrap(), false)
+                }
+                Some(KeyGrid::FourteenKey) => session.grid_key(byte),
+                _ => session.character(byte, false),
+            };
+            assert!(result.handled, "{grid:?} {text}");
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::new(mmap_only_options(
+        dir.path(),
+        &english_image_with_weight(10_000_000),
+    ))
+    .unwrap();
+    let find = |session: &Session, word, source| {
+        let snapshot = session.snapshot();
+        snapshot
+            .candidates
+            .iter()
+            .position(|row| row.word == word && row.source == source)
+            .unwrap_or_else(|| panic!("缺少 {word}：{:?}", snapshot.candidates))
+    };
+    type_text(&mut session, None, "nihao");
+    find(&session, "你好", CandidateSource::Database);
+    session.command(Command::Cancel);
+    type_text(&mut session, None, "ni");
+    let index = find(&session, "你", CandidateSource::Database);
+    assert_eq!(session.select(index).commit.as_deref(), Some("你"));
+    assert!(session.snapshot().prediction);
+    assert!(session
+        .snapshot()
+        .candidates
+        .iter()
+        .any(|row| row.word == "好"));
+
+    type_text(&mut session, None, "hello");
+    find(&session, "hello", CandidateSource::EnglishDictionary);
+    session.command(Command::Cancel);
+    type_text(&mut session, None, "nihello");
+    find(&session, "你hello", CandidateSource::Generated);
+    session.set_dedicated_english(true);
+    type_text(&mut session, None, "hell");
+    find(&session, "hello", CandidateSource::EnglishDictionary);
+    session.set_dedicated_english(false);
+
+    for grid in [KeyGrid::FourteenKey, KeyGrid::NineKey] {
+        session.set_key_grid(Some(grid));
+        type_text(&mut session, Some(grid), "nihao");
+        find(&session, "你好", CandidateSource::Database);
+        session.command(Command::Cancel);
+        type_text(&mut session, Some(grid), "hello");
+        find(&session, "hello", CandidateSource::EnglishDictionary);
+    }
+
+    session.set_dedicated_english(true);
+    type_text(&mut session, Some(KeyGrid::NineKey), "hello");
+    find(&session, "hello", CandidateSource::EnglishDictionary);
+    assert_only_mmaps(dir.path());
+    #[cfg(target_os = "linux")]
+    {
+        let root = dir.path().canonicalize().unwrap();
+        for fd in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            if let Ok(path) = std::fs::read_link(fd.path()) {
+                assert!(
+                    !path.starts_with(&root) || !path.to_string_lossy().contains(".db"),
+                    "仍持有 SQLite 文件：{}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mmap_only_session_commits_raw_english_without_creating_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = crate::Session::new(mmap_only_options(dir.path(), &english_image())).unwrap();
+    for dedicated in [false, true] {
+        session.set_dedicated_english(dedicated);
+        for byte in b"zyzzyva" {
+            assert!(session.character(*byte, false).handled);
+        }
+        let result = session.command(crate::Command::CommitRaw);
+        assert_eq!(result.commit.as_deref(), Some("zyzzyva"));
+        assert_only_mmaps(dir.path());
+        assert_eq!(result.diagnostic, None);
+    }
+}
+
+#[test]
+fn mmap_english_grid_retries_after_an_unreadable_file() {
+    use crate::{assets, Command, KeyGrid, Session};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::new(mmap_only_options(dir.path(), b"truncated")).unwrap();
+    session.set_key_grid(Some(KeyGrid::NineKey));
+    session.set_dedicated_english(true);
+    let has_hello = |session: &mut Session| {
+        for byte in b"43556" {
+            assert!(session.character(*byte, false).handled);
+        }
+        session
+            .snapshot()
+            .candidates
+            .iter()
+            .any(|row| row.word == "hello")
+    };
+    assert!(!has_hello(&mut session));
+    session.command(Command::Cancel);
+    let path = dir
+        .path()
+        .join(assets::ENGLISH_DICTIONARY)
+        .with_extension("mmap");
+    std::fs::write(path, english_image()).unwrap();
+    assert!(has_hello(&mut session));
+    assert_only_mmaps(dir.path());
+}
+
+#[test]
+fn mmap_keypad_filters_and_ranks_before_limiting_with_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("msime-english.db");
+    std::fs::write(path.with_extension("mmap"), english_image()).unwrap();
+    let overlay = SharedUserOverlay::default();
+    let dictionary = EnglishDictionary::open_with_options(&path, None, None, overlay.clone(), true);
+    let query = |pattern| {
+        let mut candidates = Vec::new();
+        dictionary.append_keypad_prefix("he", pattern, 4, 1, &mut candidates, 1);
+        candidates
+            .into_iter()
+            .map(|row| row.word.into_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(query("hell*"), ["hello"]);
+    assert_eq!(query("he*"), ["help"]);
+    assert!(dictionary.keypad_prefix_rows("he", "he*", 1).is_none());
+
+    let mut data = UserOverlayData::default();
+    data.english
+        .deleted
+        .insert(super::overlay::OverlayPair("hello".into(), "hello".into()));
+    data.english
+        .upserts
+        .push(super::overlay::EnglishOverlayRow {
+            word: "hero".into(),
+            display: "Hero".into(),
+            weight: 200,
+        });
+    overlay.replace(data);
+    assert_eq!(query("he*"), ["Hero"]);
+    let rows = dictionary.keypad_prefix_rows("he", "he*", 2).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.display.as_str())
+            .collect::<Vec<_>>(),
+        ["Hero", "help"]
+    );
+}
+
 pub(crate) fn fixture(dir: &std::path::Path) -> std::path::PathBuf {
     let path = fixtures::pinyin_db(
         dir,
