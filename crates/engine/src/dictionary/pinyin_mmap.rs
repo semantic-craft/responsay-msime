@@ -1,4 +1,5 @@
 //! MSQP v1 的零拷贝索引；只有返回候选时才复制文字，不建立堆索引。
+use super::mmap_cache::{extra_path_is_trusted, MmapCache};
 use super::DictRow;
 use crate::{
     error::{EngineError, Result},
@@ -7,10 +8,10 @@ use crate::{
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    fs::File,
     ops::Range,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    path::Path,
+    sync::{Arc, OnceLock},
 };
 pub(super) fn invalid() -> EngineError {
     EngineError::failed("Invalid mmap dictionary")
@@ -41,11 +42,10 @@ pub(super) struct Image {
     sections: Vec<Range<usize>>,
 }
 impl Image {
-    pub(super) fn open(path: &Path, magic: &[u8; 4], count: usize) -> Result<Self> {
-        let file = crate::paths::open_file_no_follow(path)?;
+    pub(super) fn from_file(file: &File, magic: &[u8; 4], count: usize) -> Result<Self> {
         // SAFETY: 资源是发布后不原地修改的只读文件；打开时校验节边界，查询时校验内部引用。
         #[allow(unsafe_code)]
-        let map = unsafe { Mmap::map(&file)? };
+        let map = unsafe { Mmap::map(file)? };
         check(
             map.len() >= f::HEADER_SIZE
                 && &map[..4] == magic
@@ -112,8 +112,13 @@ pub(crate) struct MmapPinyinStore {
     valid_extra: OnceLock<bool>,
 }
 impl MmapPinyinStore {
+    #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let image = Image::open(path, f::PINYIN_MAGIC, f::PINYIN_SECTIONS.len())?;
+        Self::from_file(&crate::paths::open_file_no_follow(path)?)
+    }
+
+    fn from_file(file: &File) -> Result<Self> {
+        let image = Image::from_file(file, f::PINYIN_MAGIC, f::PINYIN_SECTIONS.len())?;
         let mut store = Self {
             image,
             offensive: Default::default(),
@@ -125,17 +130,13 @@ impl MmapPinyinStore {
         Ok(store)
     }
     pub(crate) fn shared(path: &Path) -> Option<Arc<Self>> {
-        static CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<MmapPinyinStore>>>> = OnceLock::new();
-        let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-        if let Some(store) = cache.get(path).and_then(Weak::upgrade) {
-            return Some(store);
-        }
-        cache.retain(|_, v| v.strong_count() > 0);
-        let store = Arc::new(Self::open(path).ok()?);
-        cache.insert(path.to_owned(), Arc::downgrade(&store));
-        Some(store)
+        static CACHE: MmapCache<MmapPinyinStore> = MmapCache::new();
+        CACHE.open(path, Self::from_file)
     }
     pub(crate) fn shared_extra(path: &Path) -> Option<Arc<Self>> {
+        if !extra_path_is_trusted(path) {
+            return None;
+        }
         let store = Self::shared(path)?;
         (*store
             .valid_extra

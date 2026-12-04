@@ -491,7 +491,7 @@ impl CandidateQueries {
             LocalInputMode::DateTime => rows(query_date_time(code, now)),
             LocalInputMode::QuickPhrase => merge_quick_phrases(
                 code,
-                if self.extra_pinyin_mmap.is_some() {
+                if self.mmap.is_some() || self.extra_pinyin_mmap.is_some() {
                     if code.is_empty() || !code.bytes().all(|byte| byte.is_ascii_lowercase()) {
                         LocalQueryResult::default()
                     } else {
@@ -521,7 +521,9 @@ impl CandidateQueries {
                 MODE_RESULT_LIMIT,
                 shuangpin,
             ),
-            LocalInputMode::SuperJianpin if self.extra_pinyin_mmap.is_some() => {
+            LocalInputMode::SuperJianpin
+                if self.mmap.is_some() || self.extra_pinyin_mmap.is_some() =>
+            {
                 crate::local::jianpin::query_mmap_jianpin(
                     code,
                     scheme,

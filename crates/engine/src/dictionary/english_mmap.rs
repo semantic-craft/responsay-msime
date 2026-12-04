@@ -1,14 +1,24 @@
 //! MSEN v1 的两字节桶和借用字符串池。
+use super::mmap_cache::{extra_path_is_trusted, MmapCache};
 use super::pinyin_mmap::{bounded_range, check, invalid, Image};
 use crate::{error::Result, format::mmap as f};
+use std::fs::File;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 pub(crate) struct MmapEnglishStore {
     image: Image,
+    valid_extra: OnceLock<bool>,
 }
 impl MmapEnglishStore {
+    #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::from_file(&crate::paths::open_file_no_follow(path)?)
+    }
+
+    fn from_file(file: &File) -> Result<Self> {
         let store = Self {
-            image: Image::open(path, f::ENGLISH_MAGIC, f::ENGLISH_SECTIONS.len())?,
+            image: Image::from_file(file, f::ENGLISH_MAGIC, f::ENGLISH_SECTIONS.len())?,
+            valid_extra: OnceLock::new(),
         };
         let m = &store.image;
         check(m.s(0).len() == 65536 * 8 && m.s(3).len().is_multiple_of(16))?;
@@ -21,6 +31,22 @@ impl MmapEnglishStore {
         )?;
         Ok(store)
     }
+    pub(super) fn shared(path: &Path) -> Option<Arc<Self>> {
+        static CACHE: MmapCache<MmapEnglishStore> = MmapCache::new();
+        CACHE.open(path, Self::from_file)
+    }
+
+    pub(super) fn shared_extra(path: &Path) -> Option<Arc<Self>> {
+        if !extra_path_is_trusted(path) {
+            return None;
+        }
+        let store = Self::shared(path)?;
+        (*store
+            .valid_extra
+            .get_or_init(|| store.verify_integrity().is_ok()))
+        .then_some(store)
+    }
+
     pub(crate) fn verify_integrity(&self) -> Result<()> {
         self.image.verify_integrity()?;
         let m = &self.image;

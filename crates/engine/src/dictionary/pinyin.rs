@@ -290,7 +290,7 @@ impl PinyinDatabase {
             let Some(table) = quanpin_table(segments.len() + extra, initial) else {
                 continue;
             };
-            let page = self.range_table_rows(&table, &prefix, &upper_bound, limit);
+            let page = self.table_rows(&table, &prefix, Some(&upper_bound), limit, true);
             if !page.is_empty() {
                 if rows.is_empty() && page.len() == limit {
                     // 首个非空页直接接管，避免再分配并搬移一份相同的行存储。
@@ -310,6 +310,10 @@ impl PinyinDatabase {
                 rows.reserve_exact(required);
             }
             rows.extend(page);
+        }
+        if self.extra_mmap.is_some() {
+            rows.sort_unstable_by(layered_row_order);
+            return limit_ranked_values(rows, limit);
         }
         deduplicate_by_value(&mut rows);
         rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
@@ -960,13 +964,13 @@ impl PinyinDatabase {
                 base.truncate(fetch);
             }
             if let Some(overlay) = overlay {
-                rows.extend(merge_pinyin_rows(
-                    base,
-                    overlay,
-                    table_limit,
-                    layered,
-                    |r| codes.contains(&r.jp.as_str()),
-                ));
+                let limit = if layered { usize::MAX } else { table_limit };
+                base = merge_pinyin_rows(base, overlay, limit, layered, |r| {
+                    codes.contains(&r.jp.as_str())
+                });
+            }
+            if layered {
+                rows.extend(limit_ranked_values(base, table_limit));
             } else {
                 rows.extend(base.into_iter().take(table_limit));
             }
@@ -1204,7 +1208,7 @@ impl PinyinDatabase {
     }
 
     fn exact_table_rows(&self, table: &str, key: &str, limit: usize) -> Vec<DictRow> {
-        self.table_rows(table, key, None, limit)
+        self.table_rows(table, key, None, limit, false)
     }
     fn range_table_rows(
         &self,
@@ -1213,7 +1217,7 @@ impl PinyinDatabase {
         upper: &str,
         limit: usize,
     ) -> Vec<DictRow> {
-        self.table_rows(table, prefix, Some(upper), limit)
+        self.table_rows(table, prefix, Some(upper), limit, false)
     }
     fn table_rows(
         &self,
@@ -1221,6 +1225,7 @@ impl PinyinDatabase {
         lower: &str,
         upper: Option<&str>,
         limit: usize,
+        distinct_values: bool,
     ) -> Vec<DictRow> {
         let guard = self.overlay.read();
         let overlay = guard.pinyin.get(table);
@@ -1256,19 +1261,23 @@ impl PinyinDatabase {
                 query_capacity(limit),
             )
         };
-        if !layered && !self.needs_unbounded_overlay(overlay) {
+        let distinct_values = distinct_values && self.extra_mmap.is_some();
+        if !layered && !distinct_values && !self.needs_unbounded_overlay(overlay) {
             rows.truncate(fetch);
         }
         if let Some(overlay) = overlay {
-            merge_pinyin_rows(rows, overlay, limit, layered, |r| {
+            let overlay_limit = if distinct_values { usize::MAX } else { limit };
+            rows = merge_pinyin_rows(rows, overlay, overlay_limit, layered, |r| {
                 upper.map_or(r.key == lower, |upper| {
                     r.key.as_str() >= lower && r.key.as_str() < upper
                 })
-            })
-        } else {
-            rows.truncate(limit);
-            rows
+            });
         }
+        if distinct_values {
+            return limit_ranked_values(rows, limit);
+        }
+        rows.truncate(limit);
+        rows
     }
     fn needs_unbounded_overlay(&self, overlay: Option<&PinyinTableOverlay>) -> bool {
         self.extra_mmap.is_some() && overlay.is_some_and(|table| !table.upserts.is_empty())
@@ -1300,19 +1309,25 @@ impl PinyinDatabase {
             base.push(row);
             base.len() < limit
         };
-        let mut layered = false;
         if self.has_mmap() {
             let mut rows = self
                 .mmap
                 .as_ref()
                 .map_or_else(Vec::new, |mmap| mmap.jianpin(table, jp));
-            if let Some(extra) = &self.extra_mmap {
-                layered = merge_layered_rows(&mut rows, extra.jianpin(table, jp));
-            }
-            for row in rows
-                .into_iter()
-                .take(if layered { usize::MAX } else { fetch })
+            if self
+                .extra_mmap
+                .as_ref()
+                .is_some_and(|extra| merge_layered_rows(&mut rows, extra.jianpin(table, jp)))
             {
+                rows.retain(|row| accept(&row.key));
+                if let Some(overlay) = overlay {
+                    rows = merge_pinyin_rows(rows, overlay, usize::MAX, true, |r| {
+                        r.jp == jp && accept(&r.key)
+                    });
+                }
+                return limit_ranked_values(rows, limit);
+            }
+            for row in rows.into_iter().take(fetch) {
                 if !visit(row) {
                     break;
                 }
@@ -1321,9 +1336,7 @@ impl PinyinDatabase {
             self.visit_rows_until(&jianpin_sql(table, sql_limit(fetch)), [jp], visit);
         }
         if let Some(overlay) = overlay {
-            merge_pinyin_rows(base, overlay, limit, layered, |r| {
-                r.jp == jp && accept(&r.key)
-            })
+            merge_pinyin_overlay_rows(base, overlay, limit, |r| r.jp == jp && accept(&r.key))
         } else {
             base
         }
@@ -1908,15 +1921,25 @@ fn finish_flat_rows(mut rows: Vec<DictRow>, limit: usize) -> Vec<DictRow> {
     rows
 }
 
+pub(crate) fn limit_ranked_values(mut rows: Vec<DictRow>, limit: usize) -> Vec<DictRow> {
+    deduplicate_values(&mut rows, limit);
+    rows
+}
+
 /// First occurrence wins (QQ:774-780).
 fn deduplicate_by_value(rows: &mut Vec<DictRow>) {
-    if rows.len() < 2 {
+    deduplicate_values(rows, usize::MAX);
+}
+
+fn deduplicate_values(rows: &mut Vec<DictRow>, limit: usize) {
+    if rows.len() < 2 || limit == 0 {
+        rows.truncate(limit);
         return;
     }
     // 行数少时用已保留行线性扫描比建立哈希表更省分配，超过这个规模才值得开 `HashSet`。长词续接现在每次最多
     // 收集 `LONGER_PHRASE_EXTRA_SYLLABLES * LONGER_PHRASE_LIMIT` 行；阈值不由那一个调用点决定，`query_segments_keyed_flat`
     // 和多表合并给的行数由各自的 limit 决定，所以这里写一个跨调用点都成立的规模，而不是某一条通路的行数。
-    if rows.len() <= 36 {
+    if rows.len().min(limit) <= 36 {
         let mut write = 0;
         for read in 0..rows.len() {
             if rows[..write]
@@ -1929,6 +1952,9 @@ fn deduplicate_by_value(rows: &mut Vec<DictRow>) {
                 rows.swap(write, read);
             }
             write += 1;
+            if write == limit {
+                break;
+            }
         }
         rows.truncate(write);
         return;
@@ -1953,7 +1979,7 @@ fn deduplicate_by_value(rows: &mut Vec<DictRow>) {
         }
         write += 1;
     }
-    rows.truncate(write);
+    rows.truncate(write.min(limit));
 }
 
 #[cfg(test)]

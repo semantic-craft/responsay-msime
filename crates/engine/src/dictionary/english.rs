@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
@@ -71,8 +72,8 @@ fn dedup_prefix_rows<S: Ord>(rows: &mut Vec<(S, S, i64)>) {
 
 pub struct EnglishDictionary {
     connection: Option<Connection>,
-    mmap: Option<MmapEnglishStore>,
-    extra_mmap: Option<MmapEnglishStore>,
+    mmap: Option<Arc<MmapEnglishStore>>,
+    extra_mmap: Option<Arc<MmapEnglishStore>>,
     correction_cache: RefCell<correction::CorrectionCache>,
     translations: CustomTranslations,
     gloss_cache: Option<PathBuf>,
@@ -148,7 +149,7 @@ impl EnglishDictionary {
         };
         let overlay_generation = overlay.generation();
         let mmap = read_only
-            .then(|| MmapEnglishStore::open(&database.with_extension("mmap")).ok())
+            .then(|| MmapEnglishStore::shared(&database.with_extension("mmap")))
             .flatten();
         let connection = if mmap.is_some() {
             None
@@ -157,11 +158,7 @@ impl EnglishDictionary {
         };
         let extra_mmap = extra_mmap_path
             .filter(|path| read_only && connection.is_none() && !path.as_os_str().is_empty())
-            .and_then(|path| {
-                let store = MmapEnglishStore::open(path).ok()?;
-                store.verify_integrity().ok()?;
-                Some(store)
-            });
+            .and_then(MmapEnglishStore::shared_extra);
         Self {
             connection,
             mmap,

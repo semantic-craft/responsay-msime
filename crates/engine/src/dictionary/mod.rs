@@ -7,6 +7,7 @@ mod fixtures;
 pub mod hanzi;
 #[cfg(test)]
 mod layered_mmap_tests;
+mod mmap_cache;
 #[cfg(test)]
 pub(crate) mod mmap_tests;
 

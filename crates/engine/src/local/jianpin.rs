@@ -163,17 +163,22 @@ pub(crate) fn query_mmap_jianpin(
     let accepts =
         |key: &str| scheme != SchemeType::Shuangpin || key_matches_initials(key, &initials);
     let mut rows = base.map_or_else(Vec::new, |store| store.jianpin(&table, &jp));
-    if let Some(extra) = extra {
-        crate::dictionary::merge_layered_rows(&mut rows, extra.jianpin(&table, &jp));
-    }
+    let layered = extra.is_some_and(|store| {
+        crate::dictionary::merge_layered_rows(&mut rows, store.jianpin(&table, &jp))
+    });
     rows.retain(|row| accepts(&row.key));
     let guard = overlay.read();
     if let Some(overlay) = guard.pinyin.get(&table) {
+        let limit = if layered { usize::MAX } else { limit };
         rows = crate::dictionary::pinyin::merge_pinyin_rows(rows, overlay, limit, true, |row| {
             row.jp == jp && accepts(&row.key)
         });
     }
-    rows.truncate(limit);
+    if layered {
+        rows = crate::dictionary::pinyin::limit_ranked_values(rows, limit);
+    } else {
+        rows.truncate(limit);
+    }
     let matched_code = initials.join("'");
     LocalQueryResult {
         candidates: rows
