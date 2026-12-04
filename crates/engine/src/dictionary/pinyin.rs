@@ -1362,7 +1362,13 @@ impl PinyinDatabase {
         }
         let pattern = build_key_like_pattern(segments);
         let prefix = &pattern[..pattern.len() - 1];
-        let rows = self.range_table_rows(&table, prefix, &key_prefix_upper_bound(prefix), limit);
+        let rows = self.table_rows(
+            &table,
+            prefix,
+            Some(&key_prefix_upper_bound(prefix)),
+            limit,
+            true,
+        );
         if !rows.is_empty() {
             return rows;
         }
