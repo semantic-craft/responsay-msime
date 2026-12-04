@@ -141,6 +141,57 @@ pub fn query_jianpin_with_overlay(
     }
 }
 
+pub(crate) fn query_mmap_jianpin(
+    code: &str,
+    scheme: SchemeType,
+    limit: usize,
+    profile: &ShuangpinProfile,
+    base: Option<&crate::dictionary::pinyin_mmap::MmapPinyinStore>,
+    extra: Option<&crate::dictionary::pinyin_mmap::MmapPinyinStore>,
+    overlay: &SharedUserOverlay,
+) -> LocalQueryResult {
+    let Some(initials) = expand_code(code, scheme, profile) else {
+        return LocalQueryResult::default();
+    };
+    let Some(table) = format::build_table_name(&initials) else {
+        return LocalQueryResult::default();
+    };
+    let jp: String = initials
+        .iter()
+        .filter_map(|initial| initial.get(..1))
+        .collect();
+    let accepts =
+        |key: &str| scheme != SchemeType::Shuangpin || key_matches_initials(key, &initials);
+    let mut rows = base.map_or_else(Vec::new, |store| store.jianpin(&table, &jp));
+    if let Some(extra) = extra {
+        crate::dictionary::merge_layered_rows(&mut rows, extra.jianpin(&table, &jp));
+    }
+    rows.retain(|row| accepts(&row.key));
+    let guard = overlay.read();
+    if let Some(overlay) = guard.pinyin.get(&table) {
+        rows = crate::dictionary::pinyin::merge_pinyin_rows(rows, overlay, limit, true, |row| {
+            row.jp == jp && accepts(&row.key)
+        });
+    }
+    rows.truncate(limit);
+    let matched_code = initials.join("'");
+    LocalQueryResult {
+        candidates: rows
+            .into_iter()
+            .map(|row| {
+                WordItem::new(
+                    matched_code.clone(),
+                    row.value,
+                    row.weight,
+                    CandidateSource::Database,
+                    row.key,
+                )
+            })
+            .collect(),
+        diagnostic: None,
+    }
+}
+
 /// The ranking and fixed-position context for a jianpin code: the joined expanded initials.
 pub fn jianpin_ranking_context(
     code: &str,

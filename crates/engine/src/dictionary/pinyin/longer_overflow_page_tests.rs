@@ -91,6 +91,7 @@ fn fixture(per_length: usize) -> PinyinDatabase {
     }
     PinyinDatabase {
         mmap: None,
+        extra_mmap: None,
         connection: Some(connection),
         read_only: false,
         data_version: None,

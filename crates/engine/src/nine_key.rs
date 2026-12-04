@@ -473,6 +473,7 @@ pub struct NineKeySession {
     /// 全拼九键的可选精确拼写模式。
     precise_nine_key: bool,
     read_only_dictionaries: bool,
+    extra_dictionaries: PathBuf,
     overlay: SharedUserOverlay,
 }
 
@@ -534,6 +535,7 @@ impl NineKeySession {
             single_character_only,
             false,
             SharedUserOverlay::default(),
+            PathBuf::new(),
         )
     }
 
@@ -548,6 +550,7 @@ impl NineKeySession {
         single_character_only: bool,
         read_only_dictionaries: bool,
         overlay: SharedUserOverlay,
+        extra_dictionaries: PathBuf,
     ) -> Self {
         Self {
             paths: paths.clone(),
@@ -604,6 +607,7 @@ impl NineKeySession {
             grid: KeyGrid::NineKey,
             precise_nine_key: false,
             read_only_dictionaries,
+            extra_dictionaries,
             overlay,
         }
     }
@@ -757,6 +761,7 @@ impl NineKeySession {
             alternatives: self.sentence_alternatives,
             first_page_rows: self.first_page_rows,
             read_only: self.read_only_dictionaries,
+            extra_dictionaries: self.extra_dictionaries.clone(),
             overlay: self.overlay.clone(),
         }
     }
@@ -2694,16 +2699,22 @@ impl NineKeySession {
             let path = self.paths.dictionary(assets::ENGLISH_DICTIONARY);
             if !path.exists()
                 && !(self.read_only_dictionaries && path.with_extension("mmap").is_file())
+                && (!self.read_only_dictionaries || self.extra_dictionaries.as_os_str().is_empty())
                 && !self.overlay.has_english()
             {
                 return None;
             }
-            let english = EnglishDictionary::open_with_options(
+            let english = EnglishDictionary::open_with_extra_mmap(
                 &path,
                 None,
                 None,
                 self.overlay.clone(),
                 self.read_only_dictionaries,
+                crate::dictionary::extra_mmap_path(
+                    &self.extra_dictionaries,
+                    assets::ENGLISH_DICTIONARY,
+                )
+                .as_deref(),
             );
             if self.read_only_dictionaries && !english.ready() {
                 return None;
@@ -2861,13 +2872,18 @@ struct DictionaryOptions {
     alternatives: bool,
     first_page_rows: FirstPageRows,
     read_only: bool,
+    extra_dictionaries: PathBuf,
     overlay: SharedUserOverlay,
 }
 
 /// 打开九键用的词库，带上 `NineKeySession::dictionary_association` 给的句子联想设置。
 fn open_dictionary(paths: &RuntimePaths, options: DictionaryOptions) -> QuanpinDictionary {
-    let mut dictionary =
-        QuanpinDictionary::new_with_options(paths, options.read_only, options.overlay);
+    let mut dictionary = QuanpinDictionary::new_with_extra_mmap(
+        paths,
+        options.read_only,
+        options.overlay,
+        &options.extra_dictionaries,
+    );
     dictionary.set_sentence_association(options.association);
     dictionary.set_sentence_alternatives(options.alternatives);
     dictionary.set_first_page_rows(options.first_page_rows);

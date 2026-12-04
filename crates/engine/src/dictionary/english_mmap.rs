@@ -21,7 +21,6 @@ impl MmapEnglishStore {
         )?;
         Ok(store)
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verify_integrity(&self) -> Result<()> {
         self.image.verify_integrity()?;
         let m = &self.image;

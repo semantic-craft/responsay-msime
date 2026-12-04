@@ -35,6 +35,7 @@ use crate::types::{
     MixedExpressiveOptions, PluginCommand, QuickPhraseEntry, SchemeType, WordItem,
 };
 use crate::user_dictionary::journal::has_english_upsert;
+use std::path::{Path, PathBuf};
 
 pub const MIXED_ENGLISH_LIMIT: usize = 5;
 pub const MODE_ENGLISH_LIMIT: usize = 1_000;
@@ -81,13 +82,21 @@ pub struct CandidateQueries {
     chaizi_traditional_output: bool,
     read_only: bool,
     mmap: Option<std::sync::Arc<crate::dictionary::pinyin_mmap::MmapPinyinStore>>,
+    extra_pinyin_mmap: Option<std::sync::Arc<crate::dictionary::pinyin_mmap::MmapPinyinStore>>,
+    extra_english_mmap: Option<PathBuf>,
     overlay: SharedUserOverlay,
 }
 
 impl CandidateQueries {
     #[cfg(test)]
     pub fn new(paths: &RuntimePaths, profile: &'static ShuangpinProfile) -> Self {
-        Self::new_with_options(paths, profile, false, SharedUserOverlay::default())
+        Self::new_with_options(
+            paths,
+            profile,
+            false,
+            SharedUserOverlay::default(),
+            Path::new(""),
+        )
     }
 
     pub fn new_with_options(
@@ -95,7 +104,22 @@ impl CandidateQueries {
         profile: &'static ShuangpinProfile,
         read_only: bool,
         overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
     ) -> Self {
+        let database = read_only.then(|| paths.dictionary(assets::MAIN_DICTIONARY));
+        let mmap = database.as_ref().and_then(|path| {
+            crate::dictionary::pinyin_mmap::MmapPinyinStore::shared(&path.with_extension("mmap"))
+        });
+        let extra_pinyin_mmap = database
+            .as_ref()
+            .filter(|path| {
+                !extra_dictionaries.as_os_str().is_empty() && (mmap.is_some() || !path.is_file())
+            })
+            .and_then(|_| {
+                crate::dictionary::extra_mmap_path(extra_dictionaries, assets::MAIN_DICTIONARY)
+            })
+            .as_deref()
+            .and_then(crate::dictionary::pinyin_mmap::MmapPinyinStore::shared_extra);
         Self {
             paths: paths.clone(),
             profile,
@@ -107,15 +131,12 @@ impl CandidateQueries {
             mentions: Vec::new(),
             mention_places: false,
             chaizi_traditional_output: false,
-            mmap: read_only
-                .then(|| {
-                    crate::dictionary::pinyin_mmap::MmapPinyinStore::shared(
-                        &paths
-                            .dictionary(assets::MAIN_DICTIONARY)
-                            .with_extension("mmap"),
-                    )
-                })
-                .flatten(),
+            mmap,
+            extra_pinyin_mmap,
+            extra_english_mmap: crate::dictionary::extra_mmap_path(
+                extra_dictionaries,
+                assets::ENGLISH_DICTIONARY,
+            ),
             read_only,
             overlay,
         }
@@ -236,6 +257,50 @@ impl CandidateQueries {
         candidates.extend(slots.into_iter().flatten());
     }
 
+    fn mmap_quick_phrases(&self, matches: impl Fn(&str) -> bool) -> LocalQueryResult {
+        let guard = self.overlay.read();
+        let quick = &guard.quick;
+        let visible = |r: &&crate::dictionary::DictRow| {
+            matches(&r.key)
+                && !quick.is_deleted(&r.key, &r.value)
+                && !quick.has_upsert(&r.key, &r.value)
+        };
+        let mut rows: Vec<_> = self
+            .mmap
+            .iter()
+            .flat_map(|mmap| &mmap.quick)
+            .filter(visible)
+            .cloned()
+            .collect();
+        if let Some(extra) = &self.extra_pinyin_mmap {
+            crate::dictionary::merge_layered_rows(
+                &mut rows,
+                extra.quick.iter().filter(visible).cloned().collect(),
+            );
+        }
+        rows.extend(quick.upserts.iter().filter(|r| matches(&r.key)).map(|r| {
+            crate::dictionary::DictRow {
+                key: r.key.clone(),
+                value: r.value.clone(),
+                weight: r.weight,
+            }
+        }));
+        rows.sort_by(|a, b| {
+            b.weight
+                .cmp(&a.weight)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.value.cmp(&b.value))
+        });
+        rows.truncate(crate::local::quick_phrase::RESULT_LIMIT);
+        LocalQueryResult {
+            candidates: rows
+                .into_iter()
+                .map(|r| WordItem::new(r.key, r.value, r.weight, CandidateSource::QuickPhrase, ""))
+                .collect(),
+            diagnostic: None,
+        }
+    }
+
     /// 普通组字的编码恰好是某条快捷短语的编码时，把短语并进候选：`slot` 为 `Some(n)` 时插在第 n 个计位候选之后（`quick_phrase_slots` 学下来的位置）；为 `None`（`quick_phrase_frequency` 关着或还没有学习记录）时按 `first_page_rows`（宿主每页候选数）落在首页尾部，规则见 [`default_quick_phrase_slot`]。只认整个编码，不按前缀匹配（见 [`query_exact_quick_phrases`]）。
     pub fn insert_quick_phrase_candidates(
         &self,
@@ -247,37 +312,8 @@ impl CandidateQueries {
         if code.is_empty() || !code.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return;
         }
-        let merged = if let Some(mmap) = &self.mmap {
-            let guard = self.overlay.read();
-            let quick = &guard.quick;
-            let mut rows: Vec<_> = mmap
-                .quick
-                .iter()
-                .filter(|r| {
-                    r.key == code
-                        && !quick.is_deleted(&r.key, &r.value)
-                        && !quick.has_upsert(&r.key, &r.value)
-                })
-                .cloned()
-                .collect();
-            rows.extend(quick.upserts.iter().filter(|r| r.key == code).map(|r| {
-                crate::dictionary::DictRow {
-                    key: r.key.clone(),
-                    value: r.value.clone(),
-                    weight: r.weight,
-                }
-            }));
-            rows.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.value.cmp(&b.value)));
-            rows.truncate(crate::local::quick_phrase::RESULT_LIMIT);
-            let result = crate::local::LocalQueryResult {
-                candidates: rows
-                    .into_iter()
-                    .map(|r| {
-                        WordItem::new(r.key, r.value, r.weight, CandidateSource::QuickPhrase, "")
-                    })
-                    .collect(),
-                diagnostic: None,
-            };
+        let merged = if self.mmap.is_some() || self.extra_pinyin_mmap.is_some() {
+            let result = self.mmap_quick_phrases(|key| key == code);
             let start = self
                 .quick_phrase_table
                 .partition_point(|r| r.key.as_str() < code);
@@ -422,12 +458,13 @@ impl CandidateQueries {
         let paths = &self.paths;
         let overlay = &self.overlay;
         self.english.get_or_insert_with(|| {
-            EnglishDictionary::open_with_options(
+            EnglishDictionary::open_with_extra_mmap(
                 &paths.dictionary(assets::ENGLISH_DICTIONARY),
                 Some(&paths.resource(assets::TRANSLATIONS)),
                 Some(&paths.user(assets::LEARNED_GLOSSES)),
                 overlay.clone(),
                 self.read_only,
+                self.extra_english_mmap.as_deref(),
             )
         })
     }
@@ -454,12 +491,20 @@ impl CandidateQueries {
             LocalInputMode::DateTime => rows(query_date_time(code, now)),
             LocalInputMode::QuickPhrase => merge_quick_phrases(
                 code,
-                query_quick_phrases_with_overlay(
-                    code,
-                    &self.paths.dictionary(assets::MAIN_DICTIONARY),
-                    QUICK_PHRASE_RESULT_LIMIT,
-                    &self.overlay,
-                ),
+                if self.extra_pinyin_mmap.is_some() {
+                    if code.is_empty() || !code.bytes().all(|byte| byte.is_ascii_lowercase()) {
+                        LocalQueryResult::default()
+                    } else {
+                        self.mmap_quick_phrases(|key| key.starts_with(code))
+                    }
+                } else {
+                    query_quick_phrases_with_overlay(
+                        code,
+                        &self.paths.dictionary(assets::MAIN_DICTIONARY),
+                        QUICK_PHRASE_RESULT_LIMIT,
+                        &self.overlay,
+                    )
+                },
                 &self.quick_phrase_table,
             ),
             LocalInputMode::Emoji => query_emoji(
@@ -476,6 +521,17 @@ impl CandidateQueries {
                 MODE_RESULT_LIMIT,
                 shuangpin,
             ),
+            LocalInputMode::SuperJianpin if self.extra_pinyin_mmap.is_some() => {
+                crate::local::jianpin::query_mmap_jianpin(
+                    code,
+                    scheme,
+                    result_limit(code),
+                    shuangpin,
+                    self.mmap.as_deref(),
+                    self.extra_pinyin_mmap.as_deref(),
+                    &self.overlay,
+                )
+            }
             LocalInputMode::SuperJianpin => query_jianpin_with_overlay(
                 code,
                 scheme,

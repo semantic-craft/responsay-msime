@@ -278,6 +278,7 @@ fn a5_prediction_raises_cap_to_sixteen() {
         fixture.paths().dictionary("msime-pinyin.db"),
         true,
         Default::default(),
+        None,
     );
     prediction.show("吃", "chi", "吃", "", None);
     assert_eq!(prediction.rows.len(), 16);
@@ -326,6 +327,7 @@ INSERT INTO tbl_2_k VALUES('ke''yi','ky','可以',100);",
         fixture.main_db(),
         true,
         Default::default(),
+        None,
     );
     for seed in ["手机", "iPhone手机"] {
         prediction.show(seed, "", seed, "", None);

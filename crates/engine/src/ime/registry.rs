@@ -3,7 +3,7 @@
 //! The registry answers queries and lookups only. The reference also routed `create_word` / `update_weight_by_pinyin_and_word` / `delete_by_pinyin_and_word` through it; here the session writes pins, removals and frequency learning into user_dictionary itself, choosing the dictionary kind from the selected row's scheme (overlays.md §3.3), and phrases through its own canonical-pinyin `QuanpinEngine`, so a second writer path would only diverge from it.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::cantonese_output::CantoneseOutputOrigins;
@@ -100,6 +100,7 @@ impl ProviderRegistry {
             japanese_path,
             false,
             SharedUserOverlay::default(),
+            Path::new(""),
         )
     }
 
@@ -114,6 +115,7 @@ impl ProviderRegistry {
         japanese_path: PathBuf,
         read_only: bool,
         overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
     ) -> Self {
         let japanese_model = if japanese_path.as_os_str().is_empty() {
             paths.resource(assets::JAPANESE_MODEL)
@@ -124,11 +126,23 @@ impl ProviderRegistry {
             enabled.contains(SchemeType::Quanpin) || enabled.contains(SchemeType::Wubi);
         Self {
             enabled,
-            quanpin: quanpin_needed
-                .then(|| QuanpinEngine::new_with_options(paths, read_only, overlay.clone())),
-            shuangpin: enabled
-                .contains(SchemeType::Shuangpin)
-                .then(|| ShuangpinEngine::new_with_options(profile, paths, read_only, overlay)),
+            quanpin: quanpin_needed.then(|| {
+                QuanpinEngine::new_with_options(
+                    paths,
+                    read_only,
+                    overlay.clone(),
+                    extra_dictionaries,
+                )
+            }),
+            shuangpin: enabled.contains(SchemeType::Shuangpin).then(|| {
+                ShuangpinEngine::new_with_options(
+                    profile,
+                    paths,
+                    read_only,
+                    overlay,
+                    extra_dictionaries,
+                )
+            }),
             wubi: enabled.contains(SchemeType::Wubi).then(|| {
                 WubiProvider::with_pinyin_dictionary(
                     &wubi_database(paths),

@@ -6,7 +6,45 @@ pub(crate) mod english_mmap;
 mod fixtures;
 pub mod hanzi;
 #[cfg(test)]
+mod layered_mmap_tests;
+#[cfg(test)]
 pub(crate) mod mmap_tests;
+
+pub(crate) fn extra_mmap_path(
+    directory: &std::path::Path,
+    database: &str,
+) -> Option<std::path::PathBuf> {
+    if directory.as_os_str().is_empty() {
+        return None;
+    }
+    let mut path = directory.join(database);
+    path.set_extension("mmap");
+    Some(path)
+}
+
+pub(crate) fn merge_layered_rows(base: &mut Vec<DictRow>, extra: Vec<DictRow>) -> bool {
+    if extra.is_empty() {
+        return false;
+    }
+    base.extend(extra);
+    base.sort_unstable_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| a.value.cmp(&b.value))
+            .then_with(|| b.weight.cmp(&a.weight))
+    });
+    base.dedup_by(|a, b| a.key == b.key && a.value == b.value);
+    base.sort_unstable_by(layered_row_order);
+    true
+}
+
+pub(super) fn layered_row_order(a: &DictRow, b: &DictRow) -> std::cmp::Ordering {
+    b.weight
+        .cmp(&a.weight)
+        .then_with(|| a.value.cmp(&b.value))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
 pub mod overlay;
 pub mod pinyin;
 pub(crate) mod pinyin_mmap;

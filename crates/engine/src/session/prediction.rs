@@ -38,6 +38,7 @@ pub(super) struct Prediction {
     pending: Option<String>,
     pending_request: Option<PendingPrediction>,
     path: PathBuf,
+    extra_pinyin_mmap: Option<PathBuf>,
     read_only: bool,
     overlay: SharedUserOverlay,
     database: Option<PinyinDatabase>,
@@ -46,7 +47,13 @@ pub(super) struct Prediction {
 }
 
 impl Prediction {
-    pub fn new(enabled: bool, path: PathBuf, read_only: bool, overlay: SharedUserOverlay) -> Self {
+    pub fn new(
+        enabled: bool,
+        path: PathBuf,
+        read_only: bool,
+        overlay: SharedUserOverlay,
+        extra_pinyin_mmap: Option<PathBuf>,
+    ) -> Self {
         Self {
             enabled,
             allowed: true,
@@ -59,6 +66,7 @@ impl Prediction {
             pending: None,
             pending_request: None,
             path,
+            extra_pinyin_mmap,
             read_only,
             overlay,
             database: None,
@@ -167,8 +175,16 @@ impl Prediction {
     ) {
         // 词库在第一次联想时才打开，个人习惯行也要按词库的粗俗词表过滤，所以先打开它。
         if self.database.is_none() {
-            let database =
-                PinyinDatabase::open_with_options(&self.path, self.read_only, self.overlay.clone());
+            let database = if let Some(extra) = &self.extra_pinyin_mmap {
+                PinyinDatabase::open_with_extra_mmap(
+                    &self.path,
+                    self.read_only,
+                    self.overlay.clone(),
+                    Some(extra),
+                )
+            } else {
+                PinyinDatabase::open_with_options(&self.path, self.read_only, self.overlay.clone())
+            };
             self.offensive = database.offensive_words();
             self.database = Some(database);
         }
@@ -286,7 +302,7 @@ mod mmap_tests {
         let path = crate::dictionary::mmap_tests::fixture(dir.path());
         let overlay = SharedUserOverlay::default();
         let active = PinyinDatabase::open_with_options(&path, true, overlay.clone());
-        let mut prediction = Prediction::new(true, path, true, overlay);
+        let mut prediction = Prediction::new(true, path, true, overlay, None);
         prediction.show("你", "ni", "你", "", None);
         assert_eq!(prediction.rows[0].word, "好");
         assert!(std::sync::Arc::ptr_eq(

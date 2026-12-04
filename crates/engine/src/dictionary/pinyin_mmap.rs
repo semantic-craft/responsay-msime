@@ -75,7 +75,6 @@ impl Image {
         }
         Ok(Self { map, sections })
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verify_integrity(&self) -> Result<()> {
         let payload = &self.map[f::HEADER_SIZE..];
         let table: [u32; 256] = std::array::from_fn(|i| {
@@ -110,6 +109,7 @@ pub(crate) struct MmapPinyinStore {
     image: Image,
     pub(super) offensive: crate::lattice::offensive::OffensiveWords,
     pub(crate) quick: Vec<DictRow>,
+    valid_extra: OnceLock<bool>,
 }
 impl MmapPinyinStore {
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -118,6 +118,7 @@ impl MmapPinyinStore {
             image,
             offensive: Default::default(),
             quick: Vec::new(),
+            valid_extra: OnceLock::new(),
         };
         store.validate_layout()?;
         store.load_metadata()?;
@@ -133,6 +134,13 @@ impl MmapPinyinStore {
         let store = Arc::new(Self::open(path).ok()?);
         cache.insert(path.to_owned(), Arc::downgrade(&store));
         Some(store)
+    }
+    pub(crate) fn shared_extra(path: &Path) -> Option<Arc<Self>> {
+        let store = Self::shared(path)?;
+        (*store
+            .valid_extra
+            .get_or_init(|| store.verify_integrity().is_ok()))
+        .then_some(store)
     }
     fn key(&self, i: usize) -> Option<&str> {
         let m = &self.image;
@@ -245,13 +253,11 @@ impl MmapPinyinStore {
         }
         Ok(())
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verify_integrity(&self) -> Result<()> {
         self.image.verify_integrity()?;
         self.validate_layout()?;
         self.validate_structure()
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     fn validate_structure(&self) -> Result<()> {
         let m = &self.image;
         let widths = [0, 8, 0, 12, 8, 0, 8, 8, 0, 8, 4, 8, 4, 12];
@@ -496,7 +502,7 @@ impl MmapPinyinStore {
         rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
         rows
     }
-    pub(super) fn jianpin(&self, table: &str, code: &str) -> Vec<DictRow> {
+    pub(crate) fn jianpin(&self, table: &str, code: &str) -> Vec<DictRow> {
         let n = table
             .strip_prefix("tbl_")
             .and_then(|s| s.split_once('_'))
@@ -511,13 +517,14 @@ impl MmapPinyinStore {
         if !(1..=8).contains(&n) {
             return Vec::new();
         }
-        let mut target = vec![(n - 1) as u8];
-        target.extend(code.bytes());
+        let target = || std::iter::once((n - 1) as u8).chain(code.bytes());
         let m = &self.image;
         let key = |i| m.s(8).get(m.w(9, i * 8)..m.w(9, (i + 1) * 8));
         let count = m.s(9).len() / 8 - 1;
-        let i = self.lower(count, |i| key(i).is_none_or(|key| key < target.as_slice()));
-        if i == count || key(i) != Some(target.as_slice()) {
+        let i = self.lower(count, |i| {
+            key(i).is_none_or(|key| key.iter().copied().lt(target()))
+        });
+        if i == count || key(i).is_none_or(|key| !key.iter().copied().eq(target())) {
             return Vec::new();
         }
         let Some(refs) = self.references(9, i, 8, m.s(10).len() / 4) else {
@@ -564,17 +571,22 @@ impl MmapPinyinStore {
         refs.filter_map(|r| {
             let v = m.w(12, r * 4);
             let p = v & 0xffffff;
-            let row = self.row(self.key_index(p)?, p)?;
-            if row.key.get(..v >> 24).is_none()
-                || !row.value.starts_with(prefix)
-                || row.value.len() <= prefix.len()
+            let k = self.key_index(p)?;
+            let key = self.key(k)?;
+            let value = self.value(p)?;
+            let cut = v >> 24;
+            if key.get(..cut).is_none() || !value.starts_with(prefix) || value.len() <= prefix.len()
             {
                 return None;
             }
-            if !pinyin.is_empty() && !row.key.starts_with(&format!("{pinyin}'")) {
+            if !pinyin.is_empty()
+                && !key
+                    .strip_prefix(pinyin)
+                    .is_some_and(|tail| tail.starts_with(char::from(39)))
+            {
                 return None;
             }
-            Some((row, v >> 24))
+            Some((self.row(k, p)?, cut))
         })
         .collect()
     }

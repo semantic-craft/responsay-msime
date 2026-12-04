@@ -9,7 +9,7 @@ use std::time::Duration;
 use rusqlite::{params_from_iter, Connection, OpenFlags, Row};
 
 use super::overlay::{PinyinOverlayRow, PinyinTableOverlay, SharedUserOverlay, UserOverlayData};
-use super::{column_i64, column_text, sql_limit, DictRow};
+use super::{column_i64, column_text, layered_row_order, merge_layered_rows, sql_limit, DictRow};
 use crate::error::{EngineError, Result};
 use crate::format::{
     build_table_name, quanpin_table, MAXIMUM_NUMBERED_SYLLABLES, SHIPPED_INITIALS,
@@ -54,6 +54,7 @@ type CharacterReadings = (Option<i64>, HashMap<char, Vec<String>>);
 pub struct PinyinDatabase {
     connection: Option<Connection>,
     pub(crate) mmap: Option<Arc<MmapPinyinStore>>,
+    pub(crate) extra_mmap: Option<Arc<MmapPinyinStore>>,
     read_only: bool,
     data_version: Option<i64>,
     overlay: SharedUserOverlay,
@@ -77,6 +78,15 @@ impl PinyinDatabase {
     }
 
     pub fn open_with_options(path: &Path, read_only: bool, overlay: SharedUserOverlay) -> Self {
+        Self::open_with_extra_mmap(path, read_only, overlay, None)
+    }
+
+    pub(crate) fn open_with_extra_mmap(
+        path: &Path,
+        read_only: bool,
+        overlay: SharedUserOverlay,
+        extra_mmap_path: Option<&Path>,
+    ) -> Self {
         let overlay_generation = overlay.generation();
         let mmap = read_only
             .then(|| MmapPinyinStore::shared(&path.with_extension("mmap")))
@@ -88,9 +98,13 @@ impl PinyinDatabase {
         } else {
             open_connection(path)
         };
+        let extra_mmap = extra_mmap_path
+            .filter(|path| read_only && connection.is_none() && !path.as_os_str().is_empty())
+            .and_then(MmapPinyinStore::shared_extra);
         let mut database = Self {
             connection,
             mmap,
+            extra_mmap,
             read_only,
             data_version: None,
             overlay,
@@ -103,7 +117,11 @@ impl PinyinDatabase {
     }
 
     pub fn is_open(&self) -> bool {
-        self.mmap.is_some() || self.connection.is_some() || self.overlay.has_pinyin()
+        self.has_mmap() || self.connection.is_some() || self.overlay.has_pinyin()
+    }
+
+    pub(crate) fn has_mmap(&self) -> bool {
+        self.mmap.is_some() || self.extra_mmap.is_some()
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
@@ -230,7 +248,7 @@ impl PinyinDatabase {
             return Vec::new();
         }
         let upper_bound = key_prefix_upper_bound(prefix);
-        if self.mmap.is_none() && !self.overlay.has_pinyin() {
+        if !self.has_mmap() && !self.overlay.has_pinyin() {
             return self.rows(
                 &initial_sql(first, sql_limit(limit)),
                 [prefix, upper_bound.as_str()],
@@ -367,8 +385,7 @@ impl PinyinDatabase {
                 let key: Vec<String> = row.key.split('\'').map(str::to_owned).collect();
                 if key.len() != row.value.chars().count()
                     || !has_only_complete_pinyin_segments(&key)
-                    || (self.mmap.is_none()
-                        && !self.next_word_exists(&row.key, &row.value, overlay))
+                    || (!self.has_mmap() && !self.next_word_exists(&row.key, &row.value, overlay))
                     || result.iter().any(|word| word.value == row.value)
                 {
                     continue;
@@ -399,7 +416,9 @@ impl PinyinDatabase {
             cache.1.clear();
         }
         let base = cache.1.entry(first).or_insert_with(|| {
-            if let Some(mmap)=&self.mmap {return mmap.readings(first).into_iter().filter(|r|is_intact(&r.key)).map(|r|r.key).collect();}
+            if self.has_mmap() {
+                return self.mmap_readings(first).into_iter().filter(|r| is_intact(&r.key)).map(|r| r.key).collect();
+            }
             let mut keys = Vec::new();
             for initial in SHIPPED_INITIALS.bytes() {
                 let Some(table) = quanpin_table(1, initial) else { continue; };
@@ -430,6 +449,17 @@ impl PinyinDatabase {
         readings
     }
 
+    fn mmap_readings(&self, character: char) -> Vec<DictRow> {
+        let mut rows = self
+            .mmap
+            .as_ref()
+            .map_or_else(Vec::new, |mmap| mmap.readings(character));
+        if let Some(extra) = &self.extra_mmap {
+            merge_layered_rows(&mut rows, extra.readings(character));
+        }
+        rows
+    }
+
     fn next_word_exists(&self, key: &str, value: &str, overlay: Option<&UserOverlayData>) -> bool {
         let Some((table, _)) = word_key_table(key) else {
             return false;
@@ -442,11 +472,13 @@ impl PinyinDatabase {
                 return true;
             }
         }
-        if let Some(mmap) = &self.mmap {
-            return mmap
-                .range(&table, key, &format!("{key}\0"))
-                .iter()
-                .any(|r| r.value == value);
+        if self.has_mmap() {
+            let upper = format!("{key}\0");
+            return self.mmap.iter().chain(&self.extra_mmap).any(|mmap| {
+                mmap.range(&table, key, &upper)
+                    .iter()
+                    .any(|r| r.value == value)
+            });
         }
         let sql = format!("SELECT 1 FROM \"{table}\" WHERE key=?1 AND value=?2 LIMIT 1");
         self.connection
@@ -470,9 +502,18 @@ impl PinyinDatabase {
         let initial = segments[0].as_bytes()[0];
         let mut result = Vec::new();
         let char_count = word.chars().count() as i64;
-        if let Some(mmap) = &self.mmap {
-            let mut rows: Vec<_> = mmap
-                .continuations(word, pinyin)
+        if self.has_mmap() {
+            let mut continuations = self
+                .mmap
+                .as_ref()
+                .map_or_else(Vec::new, |mmap| mmap.continuations(word, pinyin));
+            let mut layered = false;
+            if let Some(extra) = &self.extra_mmap {
+                let more = extra.continuations(word, pinyin);
+                layered = !more.is_empty();
+                continuations.extend(more);
+            }
+            let mut rows: Vec<_> = continuations
                 .into_iter()
                 .filter_map(|(mut r, cut)| {
                     let table = word_key_table(&r.key)?.0;
@@ -496,7 +537,9 @@ impl PinyinDatabase {
                     && r.value.len() > word.len()
                     && crate::text::is_all_han(&r.value[word.len()..])
                 {
-                    rows.retain(|base| base.value != r.value[word.len()..]);
+                    if !layered {
+                        rows.retain(|base| base.value != r.value[word.len()..]);
+                    }
                     let cut = r
                         .key
                         .match_indices(char::from(39))
@@ -509,7 +552,11 @@ impl PinyinDatabase {
                     });
                 }
             }
-            rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
+            if layered {
+                rows.sort_unstable_by(layered_row_order);
+            } else {
+                rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
+            }
             deduplicate_by_value(&mut rows);
             rows.truncate(limit);
             return rows;
@@ -722,7 +769,7 @@ impl PinyinDatabase {
         reserve_hint: usize,
         result: &mut HashMap<String, Vec<DictRow>>,
     ) {
-        if self.mmap.is_some() {
+        if self.has_mmap() {
             for key in table_keys {
                 if crate::session::cancellation::cancelled() {
                     break;
@@ -849,7 +896,7 @@ impl PinyinDatabase {
             if crate::session::cancellation::cancelled() {
                 break;
             }
-            if self.mmap.is_none() && !self.overlay.has_pinyin() {
+            if !self.has_mmap() && !self.overlay.has_pinyin() {
                 let sql = jianpin_batch_sql(table, codes.len(), sql_limit(table_limit));
                 let mut inline = [const { None }; INLINE_JIANPIN_ROWS];
                 let mut inline_len = 0;
@@ -882,12 +929,25 @@ impl PinyinDatabase {
             }
             let overlay = guard.pinyin.get(table);
             let fetch = table_limit.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
-            let mut base = if let Some(mmap) = &self.mmap {
-                let mut base: Vec<_> = codes
+            let mut layered = false;
+            let mut base = if self.has_mmap() {
+                let mut base: Vec<_> = self
+                    .mmap
                     .iter()
-                    .flat_map(|code| mmap.jianpin(table, code))
+                    .flat_map(|mmap| codes.iter().flat_map(|code| mmap.jianpin(table, code)))
                     .collect();
-                base.sort_by_key(|r| std::cmp::Reverse(r.weight));
+                layered = self.extra_mmap.as_ref().is_some_and(|extra| {
+                    merge_layered_rows(
+                        &mut base,
+                        codes
+                            .iter()
+                            .flat_map(|code| extra.jianpin(table, code))
+                            .collect(),
+                    )
+                });
+                if !layered {
+                    base.sort_by_key(|r| std::cmp::Reverse(r.weight));
+                }
                 base
             } else {
                 self.rows(
@@ -896,11 +956,17 @@ impl PinyinDatabase {
                     query_capacity(table_limit),
                 )
             };
-            base.truncate(fetch);
+            if !layered && !self.needs_unbounded_overlay(overlay) {
+                base.truncate(fetch);
+            }
             if let Some(overlay) = overlay {
-                rows.extend(merge_pinyin_overlay_rows(base, overlay, table_limit, |r| {
-                    codes.contains(&r.jp.as_str())
-                }));
+                rows.extend(merge_pinyin_rows(
+                    base,
+                    overlay,
+                    table_limit,
+                    layered,
+                    |r| codes.contains(&r.jp.as_str()),
+                ));
             } else {
                 rows.extend(base.into_iter().take(table_limit));
             }
@@ -1009,10 +1075,10 @@ impl PinyinDatabase {
         if han.is_empty() || !self.is_open() {
             return false;
         }
-        if let Some(mmap) = &self.mmap {
+        if self.has_mmap() {
             return han.chars().count() == 1
-                && (mmap
-                    .readings(han.chars().next().unwrap())
+                && (self
+                    .mmap_readings(han.chars().next().unwrap())
                     .iter()
                     .any(|r| self.find_weight(&r.key, han).is_some())
                     || self
@@ -1070,7 +1136,7 @@ impl PinyinDatabase {
                 }
             }
         }
-        if self.mmap.is_some() {
+        if self.has_mmap() {
             return self
                 .exact_table_rows(&table, key, usize::MAX)
                 .iter()
@@ -1101,6 +1167,7 @@ impl PinyinDatabase {
         let database = Self {
             connection: Some(connection),
             mmap: None,
+            extra_mmap: None,
             read_only: true,
             data_version: None,
             overlay: SharedUserOverlay::default(),
@@ -1158,8 +1225,24 @@ impl PinyinDatabase {
         let guard = self.overlay.read();
         let overlay = guard.pinyin.get(table);
         let fetch = limit.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
-        let mut rows = if let Some(mmap) = &self.mmap {
-            mmap.range(table, lower, upper.unwrap_or(&format!("{lower}\0")))
+        let mut layered = false;
+        let mut rows = if self.has_mmap() {
+            let exact;
+            let upper = match upper {
+                Some(upper) => upper,
+                None => {
+                    exact = format!("{lower}\0");
+                    &exact
+                }
+            };
+            let mut rows = self
+                .mmap
+                .as_ref()
+                .map_or_else(Vec::new, |mmap| mmap.range(table, lower, upper));
+            if let Some(extra) = &self.extra_mmap {
+                layered = merge_layered_rows(&mut rows, extra.range(table, lower, upper));
+            }
+            rows
         } else if let Some(upper) = upper {
             self.rows(
                 &range_sql(table, sql_limit(fetch)),
@@ -1173,9 +1256,11 @@ impl PinyinDatabase {
                 query_capacity(limit),
             )
         };
-        rows.truncate(fetch);
+        if !layered && !self.needs_unbounded_overlay(overlay) {
+            rows.truncate(fetch);
+        }
         if let Some(overlay) = overlay {
-            merge_pinyin_overlay_rows(rows, overlay, limit, |r| {
+            merge_pinyin_rows(rows, overlay, limit, layered, |r| {
                 upper.map_or(r.key == lower, |upper| {
                     r.key.as_str() >= lower && r.key.as_str() < upper
                 })
@@ -1185,6 +1270,10 @@ impl PinyinDatabase {
             rows
         }
     }
+    fn needs_unbounded_overlay(&self, overlay: Option<&PinyinTableOverlay>) -> bool {
+        self.extra_mmap.is_some() && overlay.is_some_and(|table| !table.upserts.is_empty())
+    }
+
     fn jianpin_table_rows(
         &self,
         table: &str,
@@ -1211,8 +1300,19 @@ impl PinyinDatabase {
             base.push(row);
             base.len() < limit
         };
-        if let Some(mmap) = &self.mmap {
-            for row in mmap.jianpin(table, jp).into_iter().take(fetch) {
+        let mut layered = false;
+        if self.has_mmap() {
+            let mut rows = self
+                .mmap
+                .as_ref()
+                .map_or_else(Vec::new, |mmap| mmap.jianpin(table, jp));
+            if let Some(extra) = &self.extra_mmap {
+                layered = merge_layered_rows(&mut rows, extra.jianpin(table, jp));
+            }
+            for row in rows
+                .into_iter()
+                .take(if layered { usize::MAX } else { fetch })
+            {
                 if !visit(row) {
                     break;
                 }
@@ -1221,7 +1321,9 @@ impl PinyinDatabase {
             self.visit_rows_until(&jianpin_sql(table, sql_limit(fetch)), [jp], visit);
         }
         if let Some(overlay) = overlay {
-            merge_pinyin_overlay_rows(base, overlay, limit, |r| r.jp == jp && accept(&r.key))
+            merge_pinyin_rows(base, overlay, limit, layered, |r| {
+                r.jp == jp && accept(&r.key)
+            })
         } else {
             base
         }
@@ -1301,7 +1403,7 @@ impl PinyinDatabase {
         if table.is_empty() || keys.is_empty() || limit == 0 {
             return Vec::new();
         }
-        if self.mmap.is_some() {
+        if self.has_mmap() {
             let mut rows = Vec::new();
             let mut seen = HashSet::new();
             for key in keys
@@ -1411,9 +1513,19 @@ fn open_read_only_connection(path: &Path) -> Option<Connection> {
 }
 
 pub(crate) fn merge_pinyin_overlay_rows(
+    base: Vec<DictRow>,
+    table_overlay: &PinyinTableOverlay,
+    limit: usize,
+    matches: impl Fn(&PinyinOverlayRow) -> bool,
+) -> Vec<DictRow> {
+    merge_pinyin_rows(base, table_overlay, limit, false, matches)
+}
+
+pub(crate) fn merge_pinyin_rows(
     mut base: Vec<DictRow>,
     table_overlay: &PinyinTableOverlay,
     limit: usize,
+    layered: bool,
     matches: impl Fn(&PinyinOverlayRow) -> bool,
 ) -> Vec<DictRow> {
     if limit == 0 {
@@ -1440,7 +1552,11 @@ pub(crate) fn merge_pinyin_overlay_rows(
         return base;
     }
     merged.extend(base);
-    merged.sort_by_key(|row| std::cmp::Reverse(row.weight));
+    if layered {
+        merged.sort_unstable_by(layered_row_order);
+    } else {
+        merged.sort_by_key(|row| std::cmp::Reverse(row.weight));
+    }
     merged.truncate(limit);
     merged
 }

@@ -56,6 +56,7 @@ use crate::types::{
 };
 use crate::user_dictionary::ngram_store::PersonalNgramStore;
 use crate::user_dictionary::typo_profile::PersonalTypoProfile;
+use std::path::{Path, PathBuf};
 
 mod fuzzy_lattice;
 mod mixed_initials;
@@ -103,6 +104,7 @@ pub struct ShuangpinDictionary {
     profile: &'static ShuangpinProfile,
     database: PinyinDatabase,
     paths: RuntimePaths,
+    extra_english_mmap: Option<PathBuf>,
     sentence_tables: SentenceNgramTables,
     personal: Arc<PersonalNgramStore>,
     rerankers: Vec<NeuralReranker>,
@@ -159,7 +161,13 @@ impl ShuangpinDictionary {
 
     #[cfg(test)]
     pub fn new(profile: &'static ShuangpinProfile, paths: &RuntimePaths) -> Self {
-        Self::new_with_options(profile, paths, false, SharedUserOverlay::default())
+        Self::new_with_options(
+            profile,
+            paths,
+            false,
+            SharedUserOverlay::default(),
+            Path::new(""),
+        )
     }
 
     pub fn new_with_options(
@@ -167,12 +175,15 @@ impl ShuangpinDictionary {
         paths: &RuntimePaths,
         read_only: bool,
         overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
     ) -> Self {
         // READWRITE without CREATE: a missing dictionary stays missing and every query answers empty (SD:54-70).
-        let mut database = PinyinDatabase::open_with_options(
+        let mut database = PinyinDatabase::open_with_extra_mmap(
             &paths.dictionary(assets::MAIN_DICTIONARY),
             read_only,
             overlay.clone(),
+            crate::dictionary::extra_mmap_path(extra_dictionaries, assets::MAIN_DICTIONARY)
+                .as_deref(),
         );
         let mut sentence_tables = SentenceNgramTables::default();
         if database.is_open() {
@@ -200,6 +211,10 @@ impl ShuangpinDictionary {
             profile,
             database,
             paths: paths.clone(),
+            extra_english_mmap: crate::dictionary::extra_mmap_path(
+                extra_dictionaries,
+                assets::ENGLISH_DICTIONARY,
+            ),
             sentence_tables,
             personal,
             rerankers: Vec::new(),
@@ -1108,12 +1123,13 @@ impl ShuangpinDictionary {
         let paths = &self.paths;
         let overlay = &self.overlay;
         let english_dict = self.english_dictionary.get_or_insert_with(|| {
-            EnglishDictionary::open_with_options(
+            EnglishDictionary::open_with_extra_mmap(
                 &paths.dictionary(assets::ENGLISH_DICTIONARY),
                 Some(&paths.resource(assets::TRANSLATIONS)),
                 Some(&paths.user(assets::LEARNED_GLOSSES)),
                 overlay.clone(),
                 self.database.is_read_only(),
+                self.extra_english_mmap.as_deref(),
             )
         });
         let options = self.sentence_tables.options(self.sentence_alternatives);

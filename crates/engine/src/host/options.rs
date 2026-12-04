@@ -442,6 +442,7 @@ pub fn session_options(options: &EngineOptions) -> Result<SessionOptions> {
         cantonese_output_conversion: options.cantonese_output_conversion,
         zhuyin_dictionary: PathBuf::from(&options.zhuyin_dictionary),
         stroke_dictionary: PathBuf::from(&options.stroke_dictionary),
+        extra_dictionaries: PathBuf::new(),
         japanese_dictionary: PathBuf::from(&options.japanese_dictionary),
         helpcode_schema: options.helpcode_schema.clone(),
         helpcode_trigger_key: options.helpcode_trigger_key,

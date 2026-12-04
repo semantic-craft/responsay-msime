@@ -17,6 +17,7 @@ use std::time::Duration;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
+use super::english_mmap::MmapEnglishStore;
 use super::overlay::SharedUserOverlay;
 use super::{column_i64, column_text, sql_limit};
 use crate::assets;
@@ -59,9 +60,19 @@ fn column_text_ref<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> rusqlite::Re
 
 type PrefixRow = (String, String, i64);
 
+fn dedup_prefix_rows<S: Ord>(rows: &mut Vec<(S, S, i64)>) {
+    rows.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+}
+
 pub struct EnglishDictionary {
     connection: Option<Connection>,
-    mmap: Option<super::english_mmap::MmapEnglishStore>,
+    mmap: Option<MmapEnglishStore>,
+    extra_mmap: Option<MmapEnglishStore>,
     correction_cache: RefCell<correction::CorrectionCache>,
     translations: CustomTranslations,
     gloss_cache: Option<PathBuf>,
@@ -97,6 +108,24 @@ impl EnglishDictionary {
         overlay: SharedUserOverlay,
         read_only: bool,
     ) -> Self {
+        Self::open_with_extra_mmap(
+            database,
+            translations,
+            gloss_cache,
+            overlay,
+            read_only,
+            None,
+        )
+    }
+
+    pub(crate) fn open_with_extra_mmap(
+        database: &Path,
+        translations: Option<&Path>,
+        gloss_cache: Option<&Path>,
+        overlay: SharedUserOverlay,
+        read_only: bool,
+        extra_mmap_path: Option<&Path>,
+    ) -> Self {
         // The reference spelled "no path" as an empty string, and `RuntimePaths` still yields empty paths for missing roots, so an empty path means the default here too.
         let translations = translations.filter(|path| !path.as_os_str().is_empty());
         let gloss_cache = gloss_cache
@@ -119,17 +148,24 @@ impl EnglishDictionary {
         };
         let overlay_generation = overlay.generation();
         let mmap = read_only
-            .then(|| {
-                super::english_mmap::MmapEnglishStore::open(&database.with_extension("mmap")).ok()
-            })
+            .then(|| MmapEnglishStore::open(&database.with_extension("mmap")).ok())
             .flatten();
+        let connection = if mmap.is_some() {
+            None
+        } else {
+            open_prefix_connection(database)
+        };
+        let extra_mmap = extra_mmap_path
+            .filter(|path| read_only && connection.is_none() && !path.as_os_str().is_empty())
+            .and_then(|path| {
+                let store = MmapEnglishStore::open(path).ok()?;
+                store.verify_integrity().ok()?;
+                Some(store)
+            });
         Self {
-            connection: if mmap.is_some() {
-                None
-            } else {
-                open_prefix_connection(database)
-            },
+            connection,
             mmap,
+            extra_mmap,
             correction_cache: RefCell::default(),
             translations,
             gloss_cache,
@@ -139,8 +175,12 @@ impl EnglishDictionary {
         }
     }
 
+    fn has_mmap(&self) -> bool {
+        self.mmap.is_some() || self.extra_mmap.is_some()
+    }
+
     fn merged_rows(&self, prefix: &str, limit: usize) -> Option<Vec<PrefixRow>> {
-        if self.mmap.is_none() && !self.overlay.has_english() {
+        if !self.has_mmap() && !self.overlay.has_english() {
             return None;
         }
         let guard = self.overlay.read();
@@ -153,8 +193,10 @@ impl EnglishDictionary {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
         };
-        let mut rows = if let Some(mmap) = &self.mmap {
-            mmap.prefix(prefix)
+        let mut rows = if self.has_mmap() {
+            self.mmap
+                .as_ref()
+                .map_or_else(Vec::new, |mmap| mmap.prefix(prefix))
         } else {
             let mut base = Vec::new();
             if let Some(connection) = &self.connection {
@@ -181,8 +223,19 @@ impl EnglishDictionary {
             }
             base
         };
-        rows.sort_by(order);
-        rows.truncate(limit.saturating_add(english.deleted.len()));
+        let mut layered = false;
+        if let Some(extra) = &self.extra_mmap {
+            let extra = extra.prefix(prefix);
+            layered = !extra.is_empty();
+            if layered {
+                rows.extend(extra);
+                dedup_prefix_rows(&mut rows);
+            }
+        }
+        if !layered && (self.extra_mmap.is_none() || english.upserts.is_empty()) {
+            rows.sort_by(order);
+            rows.truncate(limit.saturating_add(english.deleted.len()));
+        }
         rows.retain(|(w, d, _)| !english.is_deleted(w, d) && !english.has_upsert(w, d));
         rows.extend(
             english
@@ -207,7 +260,7 @@ impl EnglishDictionary {
     }
 
     pub fn ready(&self) -> bool {
-        self.mmap.is_some() || self.connection.is_some() || self.overlay.has_english()
+        self.has_mmap() || self.connection.is_some() || self.overlay.has_english()
     }
 
     /// Exact word first, then weight, then shorter, then word and display (english_dictionary.cpp:39-81). Rows are `WordItem(pinyin = word, word = display, weight, EnglishDictionary)`. Empty unless the prefix is non-empty `a..=z`.
@@ -236,9 +289,9 @@ impl EnglishDictionary {
         accept_display: impl Fn(&str) -> bool,
     ) -> Option<(String, i64)> {
         if let Some(rows) = self
-            .mmap
-            .as_ref()
-            .and_then(|_| self.merged_rows(word, usize::MAX))
+            .has_mmap()
+            .then(|| self.merged_rows(word, usize::MAX))
+            .flatten()
         {
             return rows
                 .into_iter()
@@ -328,8 +381,8 @@ impl EnglishDictionary {
         if !is_lower_ascii_word(prefix) || pattern.is_empty() || limit == 0 {
             return;
         }
-        if let Some(mmap) = &self.mmap {
-            if let Some(rows) = self.mmap_keypad_rows(mmap, prefix, pattern, limit, Some(typed)) {
+        if self.has_mmap() {
+            if let Some(rows) = self.mmap_keypad_rows(prefix, pattern, limit, Some(typed)) {
                 append_keypad_ranked(&rows, typed, limit, candidates, capacity);
             }
             return;
@@ -436,8 +489,8 @@ impl EnglishDictionary {
         if !is_lower_ascii_word(prefix) || pattern.is_empty() {
             return None;
         }
-        if let Some(mmap) = &self.mmap {
-            return self.mmap_keypad_rows(mmap, prefix, pattern, limit, None);
+        if self.has_mmap() {
+            return self.mmap_keypad_rows(prefix, pattern, limit, None);
         }
         let upper_bound = prefix_upper_bound(prefix);
         if self.overlay.has_english() {
@@ -540,7 +593,6 @@ impl EnglishDictionary {
 
     fn mmap_keypad_rows(
         &self,
-        mmap: &super::english_mmap::MmapEnglishStore,
         prefix: &str,
         pattern: &str,
         limit: usize,
@@ -548,20 +600,38 @@ impl EnglishDictionary {
     ) -> Option<Vec<KeypadRow>> {
         let guard = self.overlay.read();
         let english = &guard.english;
-        let base = mmap.prefix_rows(prefix).filter(|&(word, display, _)| {
-            !english.is_deleted(word, display) && !english.has_upsert(word, display)
-        });
+        let visible = |&(word, display, _): &(&str, &str, i64)| {
+            !english.is_deleted(word, display)
+                && !english.has_upsert(word, display)
+                && ascii_glob_matches(pattern.as_bytes(), word.as_bytes())
+        };
+        let base = self
+            .mmap
+            .iter()
+            .flat_map(|mmap| mmap.prefix_rows(prefix))
+            .filter(visible);
+        let mut extra = self
+            .extra_mmap
+            .iter()
+            .flat_map(|mmap| mmap.prefix_rows(prefix))
+            .filter(visible)
+            .peekable();
         let upserts = english.upserts.iter().filter_map(|row| {
             let word = row.word.as_str();
             (word.starts_with(prefix) && word.bytes().all(|byte| byte.is_ascii_alphabetic()))
                 .then_some((word, row.display.as_str(), row.weight))
         });
         let scan_limit = typed.map_or_else(|| limit.saturating_add(1), |_| usize::MAX);
-        let mut rows: Vec<_> = base
-            .chain(upserts)
-            .filter(|(word, _, _)| ascii_glob_matches(pattern.as_bytes(), word.as_bytes()))
-            .take(scan_limit)
-            .collect();
+        let upserts =
+            upserts.filter(|(word, _, _)| ascii_glob_matches(pattern.as_bytes(), word.as_bytes()));
+        let mut rows: Vec<_> = if extra.peek().is_some() {
+            let mut rows = base.chain(extra).collect();
+            dedup_prefix_rows(&mut rows);
+            rows.extend(upserts);
+            rows
+        } else {
+            base.chain(upserts).take(scan_limit).collect()
+        };
         let rank = |&(word, display, weight): &(&str, &str, i64)| {
             (
                 !(typed == Some(display.len()) && weight > 0),
