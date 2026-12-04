@@ -6,7 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLockReadGuard};
 use std::time::Duration;
 
@@ -252,6 +252,7 @@ pub struct QuanpinDictionary {
     database: PinyinDatabase,
     read_only: bool,
     paths: RuntimePaths,
+    extra_english_mmap: Option<PathBuf>,
     sentence_tables: SentenceNgramTables,
     typo_profile: Arc<PersonalTypoProfile>,
     /// The profile generation the cached lists were built under.
@@ -338,15 +339,26 @@ impl QuanpinDictionary {
         Self::new_with_options(paths, false, SharedUserOverlay::default())
     }
 
+    #[cfg(test)]
     pub fn new_with_options(
         paths: &RuntimePaths,
         read_only: bool,
         overlay: SharedUserOverlay,
     ) -> Self {
-        let database = PinyinDatabase::open_with_options(
+        Self::new_with_extra_mmap(paths, read_only, overlay, Path::new(""))
+    }
+
+    pub fn new_with_extra_mmap(
+        paths: &RuntimePaths,
+        read_only: bool,
+        overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
+    ) -> Self {
+        let database = PinyinDatabase::open_with_extra_mmap(
             &paths.dictionary(MAIN_DICTIONARY),
             read_only,
             overlay.clone(),
+            crate::dictionary::extra_mmap_path(extra_dictionaries, MAIN_DICTIONARY).as_deref(),
         );
         database.warm_up();
         // 构造时预热并保留表；共享缓存淘汰不能让按键查询重新映射和检查整张表。
@@ -364,11 +376,15 @@ impl QuanpinDictionary {
         let personal_version = personal.version();
         let typo_profile = PersonalTypoProfile::shared(&journal);
         let typo_generation = typo_profile.generation();
-        let scale = if database.mmap.is_some() { 64 } else { 1 }; // 映射可重查，收紧只读缓存。
+        let scale = if database.has_mmap() { 64 } else { 1 }; // 映射可重查，收紧只读缓存。
         let mut dictionary = Self {
             database,
             read_only,
             paths: paths.clone(),
+            extra_english_mmap: crate::dictionary::extra_mmap_path(
+                extra_dictionaries,
+                crate::assets::ENGLISH_DICTIONARY,
+            ),
             sentence_tables,
             typo_profile,
             typo_generation,
@@ -439,9 +455,8 @@ impl QuanpinDictionary {
     ) -> Vec<WordItem> {
         let _stage = self
             .database
-            .mmap
-            .as_ref()
-            .map(|_| cancellation::Scope::phase(2));
+            .has_mmap()
+            .then(|| cancellation::Scope::phase(2));
         let mut result = self.query_exact(raw, segmentation, autocorrect_types);
         #[cfg(test)]
         mmap_tests::AFTER_EXACT.with(|hook| {
@@ -1171,7 +1186,7 @@ impl QuanpinDictionary {
         cold: ColdRows,
         project: impl FnOnce(Cow<'_, [WordItem]>, bool) -> P,
     ) -> Vec<WordItem> {
-        if self.database.mmap.is_none() || !cancellation::is_active() {
+        if !self.database.has_mmap() || !cancellation::is_active() {
             return self.query_exact_full(raw, segmentation, types, cold, |_| {}, project);
         }
         let mut fallback = None;
@@ -1216,7 +1231,7 @@ impl QuanpinDictionary {
         prepare: impl FnOnce(&mut Self),
         project: impl FnOnce(Cow<'_, [WordItem]>, bool) -> P,
     ) -> Vec<WordItem> {
-        if raw.is_empty() || (self.database.mmap.is_none() && cancellation::cancelled()) {
+        if raw.is_empty() || (!self.database.has_mmap() && cancellation::cancelled()) {
             return project(Cow::Owned(Vec::new()), false).into().selected();
         }
         self.current_autocorrect_types = types;
@@ -1565,12 +1580,13 @@ impl QuanpinDictionary {
         let paths = &self.paths;
         let overlay = &self.overlay;
         let english_dict = self.english_dictionary.get_or_insert_with(|| {
-            EnglishDictionary::open_with_options(
+            EnglishDictionary::open_with_extra_mmap(
                 &paths.dictionary(crate::assets::ENGLISH_DICTIONARY),
                 Some(&paths.resource(crate::assets::TRANSLATIONS)),
                 Some(&paths.user(crate::assets::LEARNED_GLOSSES)),
                 overlay.clone(),
                 self.database.is_read_only(),
+                self.extra_english_mmap.as_deref(),
             )
         });
         let options = self.sentence_tables.options(self.sentence_alternatives);

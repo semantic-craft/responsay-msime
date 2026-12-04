@@ -21,6 +21,7 @@ use crate::types::{
     autocorrect_type, CandidateSource, FuzzyPinyinOptions, QueryRequest, SchemeType,
     ShuangpinProfileKind, WordItem,
 };
+use std::path::{Path, PathBuf};
 
 // 双拼模糊候选的短合并直接扫描已有词，避免临时哈希表和重复索引分配。
 const SMALL_FUZZY_DEDUP: usize = 64;
@@ -322,6 +323,7 @@ pub struct ShuangpinEngine {
     profile: &'static ShuangpinProfile,
     dictionary: ShuangpinDictionary,
     paths: RuntimePaths,
+    extra_dictionaries: PathBuf,
     read_only: bool,
     overlay: crate::dictionary::overlay::SharedUserOverlay,
     /// Opened on the first fuzzy query only.
@@ -336,6 +338,7 @@ impl ShuangpinEngine {
             paths,
             false,
             crate::dictionary::overlay::SharedUserOverlay::default(),
+            Path::new(""),
         )
     }
 
@@ -344,6 +347,7 @@ impl ShuangpinEngine {
         paths: &RuntimePaths,
         read_only: bool,
         overlay: crate::dictionary::overlay::SharedUserOverlay,
+        extra_dictionaries: &Path,
     ) -> Self {
         Self {
             profile,
@@ -352,8 +356,10 @@ impl ShuangpinEngine {
                 paths,
                 read_only,
                 overlay.clone(),
+                extra_dictionaries,
             ),
             paths: paths.clone(),
+            extra_dictionaries: extra_dictionaries.to_path_buf(),
             read_only,
             overlay,
             fuzzy_dictionary: None,
@@ -733,7 +739,12 @@ impl ShuangpinEngine {
         let read_only = self.read_only;
         let overlay = &self.overlay;
         let fuzzy_dictionary = self.fuzzy_dictionary.get_or_insert_with(|| {
-            QuanpinDictionary::new_with_options(paths, read_only, overlay.clone())
+            QuanpinDictionary::new_with_extra_mmap(
+                paths,
+                read_only,
+                overlay.clone(),
+                &self.extra_dictionaries,
+            )
         });
         let mut fuzzy = fuzzy_dictionary.fuzzy_candidates(
             &to_quanpin_segmentation(raw_segmentation, self.profile),

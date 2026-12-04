@@ -52,21 +52,43 @@ impl DictionaryComposer {
         read_only: bool,
         overlay: SharedUserOverlay,
     ) -> Self {
+        Self::with_extra_mmap(paths, languages, model, read_only, overlay, Path::new(""))
+    }
+
+    pub(crate) fn with_extra_mmap(
+        paths: &RuntimePaths,
+        languages: &[Language],
+        model: &Path,
+        read_only: bool,
+        overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
+    ) -> Self {
         let languages: Vec<_> = [Language::Chinese, Language::English, Language::Japanese]
             .into_iter()
             .filter(|language| languages.contains(language))
             .collect();
         let active = languages.len() >= 2;
         Self {
-            chinese: (active && languages.contains(&Language::Chinese))
-                .then(|| QuanpinEngine::new_with_options(paths, read_only, overlay.clone())),
+            chinese: (active && languages.contains(&Language::Chinese)).then(|| {
+                QuanpinEngine::new_with_options(
+                    paths,
+                    read_only,
+                    overlay.clone(),
+                    extra_dictionaries,
+                )
+            }),
             english: (active && languages.contains(&Language::English)).then(|| {
-                EnglishDictionary::open_with_options(
+                EnglishDictionary::open_with_extra_mmap(
                     &paths.dictionary(assets::ENGLISH_DICTIONARY),
                     None,
                     None,
                     overlay,
                     read_only,
+                    crate::dictionary::extra_mmap_path(
+                        extra_dictionaries,
+                        assets::ENGLISH_DICTIONARY,
+                    )
+                    .as_deref(),
                 )
             }),
             japanese: (active && languages.contains(&Language::Japanese))

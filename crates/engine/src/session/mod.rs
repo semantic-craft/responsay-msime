@@ -201,6 +201,16 @@ impl Session {
     /// Validates the paths and every option (`INVALID_SESSION_OPTIONS`, `UNKNOWN_HELPCODE_SCHEMA`), loads the helpcode table and applies the options in the reference order (session.cpp:11-30, 57-66).
     pub fn new(options: SessionOptions) -> Result<Session> {
         options.paths.validate()?;
+        let extra = &options.extra_dictionaries;
+        #[cfg(target_arch = "wasm32")]
+        let absolute = extra.has_root();
+        #[cfg(not(target_arch = "wasm32"))]
+        let absolute = extra.is_absolute();
+        if !extra.as_os_str().is_empty() && !absolute {
+            return Err(crate::error::EngineError::invalid(
+                crate::diagnostics::INVALID_SESSION_OPTIONS,
+            ));
+        }
         let mmap = (!options.learning)
             .then(|| {
                 crate::dictionary::pinyin_mmap::MmapPinyinStore::shared(
@@ -246,6 +256,7 @@ impl Session {
                     options.single_character_only,
                     read_only_dictionaries,
                     grid_overlay.clone(),
+                    options.extra_dictionaries,
                 );
                 nine_key.set_stroke_dictionary(options.stroke_dictionary.clone());
                 nine_key.set_precise_nine_key(options.precise_nine_key);
@@ -290,6 +301,7 @@ impl Session {
                 options.paths.dictionary(crate::assets::MAIN_DICTIONARY),
                 read_only_dictionaries,
                 overlay.clone(),
+                crate::dictionary::extra_mmap_path(extra, crate::assets::MAIN_DICTIONARY),
             ),
             overlay,
             candidates_dirty: false,

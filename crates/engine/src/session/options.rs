@@ -44,6 +44,8 @@ pub struct SessionOptions {
     pub zhuyin_dictionary: PathBuf,
     /// Where `msime-stroke.db` is; empty when the host has none. Read only when Stroke is activated, which fails without it.
     pub stroke_dictionary: PathBuf,
+    /// 只读会话的额外 mmap 词包目录。非空时必须是绝对路径。
+    pub extra_dictionaries: PathBuf,
     /// `msime-japanese.dat` 的位置；为空时读资源目录里的那份。文件缺失时日文只给假名行。
     pub japanese_dictionary: PathBuf,
     pub helpcode_schema: String,
@@ -144,6 +146,7 @@ impl SessionOptions {
             cantonese_output_conversion: None,
             zhuyin_dictionary: PathBuf::new(),
             stroke_dictionary: PathBuf::new(),
+            extra_dictionaries: PathBuf::new(),
             japanese_dictionary: PathBuf::new(),
             helpcode_schema: "wubi86".to_owned(),
             helpcode_trigger_key: None,

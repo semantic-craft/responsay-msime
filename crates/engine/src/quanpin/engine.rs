@@ -15,6 +15,7 @@ use crate::paths::RuntimePaths;
 use crate::pinyin::active_helpcode::{detect_active_helpcode_length, strip_active_helpcodes};
 use crate::pinyin::segment::{cut_pinyin_by_mode, join_segments, split_segments, CutMode};
 use crate::types::{request_autocorrect_mask, CandidateSource, QueryRequest, SchemeType, WordItem};
+use std::path::Path;
 
 use super::QuanpinDictionary;
 
@@ -29,16 +30,22 @@ mod initial_helpcode_tests;
 impl QuanpinEngine {
     #[cfg(test)]
     pub fn new(paths: &RuntimePaths) -> Self {
-        Self::new_with_options(paths, false, SharedUserOverlay::default())
+        Self::new_with_options(paths, false, SharedUserOverlay::default(), Path::new(""))
     }
 
     pub fn new_with_options(
         paths: &RuntimePaths,
         read_only: bool,
         overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
     ) -> Self {
         Self {
-            dictionary: QuanpinDictionary::new_with_options(paths, read_only, overlay),
+            dictionary: QuanpinDictionary::new_with_extra_mmap(
+                paths,
+                read_only,
+                overlay,
+                extra_dictionaries,
+            ),
         }
     }
 
@@ -102,16 +109,10 @@ impl QuanpinEngine {
         let codes = &request.raw_input[request.raw_input.len() - helpcode_length..];
         let rows = {
             let mut dictionary = self.dictionary.row_cache_batch();
-            let mut rows =
-                dictionary.query(&base, &base_segmentation, types, request.fuzzy_pinyin);
+            let mut rows = dictionary.query(&base, &base_segmentation, types, request.fuzzy_pinyin);
             // 有效辅助码已保证基础读音完整；单字母不能沿用首屏的 24 行截断。
             if base.len() == 1 {
-                dictionary.complete_initial_candidates(
-                    &base,
-                    &base_segmentation,
-                    types,
-                    &mut rows,
-                );
+                dictionary.complete_initial_candidates(&base, &base_segmentation, types, &mut rows);
             }
             rows
         };

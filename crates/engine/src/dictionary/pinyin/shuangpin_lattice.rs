@@ -43,6 +43,9 @@ impl PinyinDatabase {
             }) && actual.next().is_none()
         };
         let scan_limit_value = build_mixed_jianpin_scan_limit(limit);
+        if self.extra_mmap.is_some() {
+            return self.jianpin_table_rows(&table, &jp, scan_limit_value, limit, span_matches);
+        }
         if self.overlay.has_pinyin() {
             let guard = self.overlay.read();
             if let Some(table_overlay) = guard.pinyin.get(&table) {

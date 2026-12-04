@@ -61,6 +61,7 @@ pub(super) struct CreatingWordProgress {
 
 pub(super) struct InputSession {
     pub paths: RuntimePaths,
+    pub(super) extra_dictionaries: PathBuf,
     pub journal_path: PathBuf,
     pub read_only_dictionaries: bool,
     pub overlay: SharedUserOverlay,
@@ -205,6 +206,7 @@ impl InputSession {
             options.japanese_dictionary.clone(),
             read_only_dictionaries,
             overlay.clone(),
+            &options.extra_dictionaries,
         )?;
         engine.set_force_cantonese_shuangpin(options.force_cantonese_shuangpin);
         engine.set_cantonese_output_conversion(options.cantonese_output_conversion);
@@ -223,6 +225,7 @@ impl InputSession {
                 profile,
                 read_only_dictionaries,
                 overlay.clone(),
+                &options.extra_dictionaries,
             ),
             quick_phrase_candidates: options.quick_phrase_candidates,
             quick_phrase_frequency: options.quick_phrase_frequency,
@@ -262,12 +265,13 @@ impl InputSession {
                 } else {
                     options.japanese_dictionary.clone()
                 };
-                crate::multilingual::DictionaryComposer::with_options(
+                crate::multilingual::DictionaryComposer::with_extra_mmap(
                     &paths,
                     &options.multilingual_languages,
                     &model,
                     read_only_dictionaries,
                     overlay.clone(),
+                    &options.extra_dictionaries,
                 )
             }),
             multilingual_conversion: None,
@@ -310,6 +314,7 @@ impl InputSession {
             pending_touch: None,
             committed_spans: CommittedSpanList::default(),
             journal_path: journal,
+            extra_dictionaries: options.extra_dictionaries.clone(),
             read_only_dictionaries,
             overlay,
             paths,

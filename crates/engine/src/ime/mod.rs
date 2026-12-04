@@ -8,7 +8,7 @@ pub mod registry;
 pub mod scheme;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::assets;
@@ -162,6 +162,7 @@ impl ImeSession {
         japanese_dictionary: PathBuf,
         read_only: bool,
         overlay: SharedUserOverlay,
+        extra_dictionaries: &Path,
     ) -> Result<Self> {
         let mut registry = ProviderRegistry::new_with_options(
             enabled,
@@ -173,6 +174,7 @@ impl ImeSession {
             japanese_dictionary,
             read_only,
             overlay,
+            extra_dictionaries,
         );
         registry.activate(scheme)?;
         let zhuyin = registry.take_dictionary(scheme);

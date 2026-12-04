@@ -15,10 +15,10 @@ impl PinyinDatabase {
             return Vec::new();
         };
         // 键只含小写字母与分隔符；追加 NUL 将公共范围查询的下界变成严格大于。
-        self.table_rows(
+        self.range_table_rows(
             &table,
             &format!("{key}\0"),
-            Some(&key_prefix_upper_bound(key)),
+            &key_prefix_upper_bound(key),
             12,
         )
     }

@@ -19,12 +19,12 @@ use super::{
 };
 use crate::{format::mmap as f, pinyin::jianpin::QuerySource};
 use sha2::{Digest, Sha256};
-fn words(out: &mut Vec<u8>, values: &[usize]) {
+pub(super) fn words(out: &mut Vec<u8>, values: &[usize]) {
     for v in values {
         out.extend_from_slice(&(*v as u32).to_le_bytes());
     }
 }
-fn image(magic: &[u8; 4], sections: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn image(magic: &[u8; 4], sections: &[Vec<u8>]) -> Vec<u8> {
     let mut out = vec![0; 64 + sections.len() * 16];
     for (i, s) in sections.iter().enumerate() {
         out.resize(out.len().next_multiple_of(8), 0);
@@ -55,7 +55,7 @@ fn seal(out: &mut [u8]) {
     let hash = Sha256::digest(&out[64..]);
     out[24..56].copy_from_slice(&hash);
 }
-fn pinyin_image() -> Vec<u8> {
+pub(super) fn pinyin_image() -> Vec<u8> {
     // 手算的两键、三词夹具，目录按桶号、键字节排序。
     let mut s: [Vec<u8>; 14] = std::array::from_fn(|_| Vec::new());
     words(&mut s[0], &[0, 0]);
@@ -83,16 +83,6 @@ pub(crate) fn rows_fixture(
     dir: &std::path::Path,
     rows: &[(&str, &str, i64)],
 ) -> std::path::PathBuf {
-    let mut rows = rows.to_vec();
-    let bucket = |key: &str| {
-        (key.split('\'').count().min(8) - 1) * 26 + usize::from(key.as_bytes()[0] - b'a')
-    };
-    rows.sort_by(|a, b| {
-        bucket(a.0)
-            .cmp(&bucket(b.0))
-            .then(a.0.cmp(b.0))
-            .then(b.2.cmp(&a.2))
-    });
     let tables: Vec<_> = rows
         .iter()
         .map(|r| {
@@ -106,9 +96,39 @@ pub(crate) fn rows_fixture(
         .map(|(r, t)| (t.as_str(), r.0, r.1, r.2))
         .collect();
     let path = fixtures::pinyin_db(dir, &sql_rows);
+    std::fs::write(path.with_extension("mmap"), pinyin_rows_image(rows)).unwrap();
+    path
+}
+
+pub(super) fn pinyin_rows_image(rows: &[(&str, &str, i64)]) -> Vec<u8> {
+    pinyin_image_with_quick_phrases(rows, &[])
+}
+
+pub(super) fn pinyin_image_with_quick_phrases(
+    rows: &[(&str, &str, i64)],
+    quick: &[(&str, &str, i64)],
+) -> Vec<u8> {
+    let mut rows = rows.to_vec();
+    let bucket = |key: &str| {
+        (key.split('\'').count().min(8) - 1) * 26 + usize::from(key.as_bytes()[0] - b'a')
+    };
+    rows.sort_by(|a, b| {
+        bucket(a.0)
+            .cmp(&bucket(b.0))
+            .then(a.0.cmp(b.0))
+            .then(b.2.cmp(&a.2))
+    });
     let mut s: [Vec<u8>; 14] = std::array::from_fn(|_| Vec::new());
-    words(&mut s[0], &[0, 0]);
+    words(&mut s[0], &[0, quick.len()]);
+    for &(key, value, weight) in quick {
+        words(&mut s[0], &[key.len(), value.len(), weight as usize]);
+        s[0].extend(key.bytes());
+        s[0].extend(value.bytes());
+    }
     let mut key_count = 0;
+    let mut readings = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut jianpin = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut continuations = std::collections::BTreeMap::<_, Vec<_>>::new();
     for b in 0..208 {
         let start = key_count;
         for (index, r) in rows.iter().enumerate().filter(|(_, r)| bucket(r.0) == b) {
@@ -121,17 +141,63 @@ pub(crate) fn rows_fixture(
             let packed =
                 (s[5].len() << 8) | (r.1.len() << 1) | usize::from(crate::text::is_all_han(r.1));
             words(&mut s[4], &[packed, r.2 as usize]);
+            let value_offset = s[5].len();
             s[5].extend(r.1.as_bytes());
+            let segments: Vec<_> = r.0.split('\'').collect();
+            if let [c] = r.1.chars().collect::<Vec<_>>().as_slice() {
+                readings.entry(*c).or_default().push((key_count - 1, index));
+            }
+            let code: Vec<_> = std::iter::once((segments.len().min(8) - 1) as u8)
+                .chain(segments.iter().map(|part| part.as_bytes()[0]))
+                .collect();
+            jianpin.entry(code).or_default().push(index);
+            if segments.len() > 1 && crate::text::is_all_han(r.1) {
+                if let Some((end, _)) = r.1.char_indices().nth(1) {
+                    continuations
+                        .entry(&r.1[..end])
+                        .or_default()
+                        .push((value_offset, ((segments[0].len() + 1) << 24) | index));
+                }
+            }
         }
         words(&mut s[1], &[start, key_count]);
     }
     let key_bytes = s[2].len();
     words(&mut s[3], &[key_bytes, rows.len(), 0]);
-    words(&mut s[6], &[u32::MAX as usize, 0]);
-    words(&mut s[9], &[0, 0]);
-    words(&mut s[11], &[0, 0]);
-    std::fs::write(path.with_extension("mmap"), image(f::PINYIN_MAGIC, &s)).unwrap();
-    path
+    for (character, rows) in readings {
+        let start = s[7].len() / 8;
+        words(&mut s[6], &[character as usize, start]);
+        for (key, post) in rows {
+            words(&mut s[7], &[key, post]);
+        }
+    }
+    let readings_end = s[7].len() / 8;
+    words(&mut s[6], &[u32::MAX as usize, readings_end]);
+    for (code, mut posts) in jianpin {
+        let offset = s[8].len();
+        let start = s[10].len() / 4;
+        words(&mut s[9], &[offset, start]);
+        s[8].extend(code);
+        posts.sort_by_key(|&post| std::cmp::Reverse(rows[post].2));
+        words(&mut s[10], &posts);
+    }
+    let (code_end, jianpin_end) = (s[8].len(), s[10].len() / 4);
+    words(&mut s[9], &[code_end, jianpin_end]);
+    for (index, (prefix, mut posts)) in continuations.into_iter().enumerate() {
+        let start = s[12].len() / 4;
+        words(&mut s[11], &[(posts[0].0 << 8) | 16 | prefix.len(), start]);
+        words(
+            &mut s[13],
+            &[prefix.chars().next().unwrap() as usize, index, index + 1],
+        );
+        posts.sort_by_key(|&(_, packed)| std::cmp::Reverse(rows[packed & 0xffffff].2));
+        for (_, packed) in posts.into_iter().take(f::ASSOC_LIMIT) {
+            words(&mut s[12], &[packed]);
+        }
+    }
+    let assoc_end = s[12].len() / 4;
+    words(&mut s[11], &[0, assoc_end]);
+    image(f::PINYIN_MAGIC, &s)
 }
 
 #[test]
@@ -214,28 +280,41 @@ fn mmap_predictions_reject_non_han_overlay_suffixes() {
         sqlite.query_next_words("你", "ni", 16)
     );
 }
-fn english_image() -> Vec<u8> {
+pub(super) fn english_image() -> Vec<u8> {
     english_image_with_weight(100)
 }
 
 fn english_image_with_weight(hello_weight: u64) -> Vec<u8> {
+    english_rows_image(&[("hello", "hello", hello_weight), ("help", "help", 90)])
+}
+
+pub(super) fn english_rows_image(rows: &[(&str, &str, u64)]) -> Vec<u8> {
+    let mut rows = rows.to_vec();
+    rows.sort_by(|a, b| a.0.cmp(b.0).then_with(|| b.2.cmp(&a.2)).then(a.1.cmp(b.1)));
     let mut s: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
-    let bucket = usize::from(b'h') * 256 + usize::from(b'e');
-    for b in 0..65536 {
-        words(
-            &mut s[0],
-            &[2 * usize::from(b > bucket), 2 * usize::from(b >= bucket)],
-        );
+    let mut end = 0;
+    for bucket in 0..65536 {
+        let start = end;
+        while let Some(&(word, display, weight)) = rows.get(end) {
+            let key = word.as_bytes();
+            if usize::from(key[0]) * 256 + usize::from(*key.get(1).unwrap_or(&0)) != bucket {
+                break;
+            }
+            let word_ref = (s[1].len() << 8) | word.len();
+            let display_ref = (s[2].len() << 8) | display.len();
+            s[1].extend(word.bytes());
+            s[2].extend(display.bytes());
+            words(&mut s[3], &[word_ref, display_ref]);
+            s[3].extend(weight.to_le_bytes());
+            end += 1;
+        }
+        words(&mut s[0], &[start, end]);
     }
-    s[1] = b"hellohelp".to_vec();
-    words(&mut s[3], &[5, 133]);
-    s[3].extend(hello_weight.to_le_bytes());
-    words(&mut s[3], &[(5 << 8) | 4, (5 << 8) | 132]);
-    s[3].extend(90u64.to_le_bytes());
+    assert_eq!(end, rows.len());
     image(f::ENGLISH_MAGIC, &s)
 }
 
-fn mmap_only_options(root: &std::path::Path, english: &[u8]) -> crate::SessionOptions {
+pub(super) fn mmap_only_options(root: &std::path::Path, english: &[u8]) -> crate::SessionOptions {
     use crate::{assets, RuntimePaths, SchemeSet, SchemeType, SessionOptions};
 
     let pinyin = pinyin_image();

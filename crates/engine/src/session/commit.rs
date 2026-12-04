@@ -564,7 +564,12 @@ impl InputSession {
         let read_only = self.read_only_dictionaries;
         let overlay = &self.overlay;
         self.canonical_phrase_engine.get_or_insert_with(|| {
-            QuanpinEngine::new_with_options(paths, read_only, overlay.clone())
+            QuanpinEngine::new_with_options(
+                paths,
+                read_only,
+                overlay.clone(),
+                &self.extra_dictionaries,
+            )
         })
     }
 
