@@ -1338,12 +1338,12 @@ fn online_rows_land_in_the_series_slot_the_query_used() {
     assert_eq!(words(&listed[listed.len() - 2..]), ["智能甲", "智能乙"]);
     assert!(!contains(&listed, "倪好"));
 
-    let two = vec!["一".to_string(), "二".to_string()];
+    let over_quota: Vec<String> = (0..9).map(|i| format!("云{i}")).collect();
     assert!(!dictionary.insert_online_words(
         "nihao",
         "ni'hao",
         NONE,
-        &two,
+        &over_quota,
         CandidateSource::CloudSuggestion
     ));
     assert!(!dictionary.insert_online_words(

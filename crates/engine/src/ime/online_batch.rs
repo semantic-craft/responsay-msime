@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::types::{CandidateSource, WordItem};
 
 pub const AI_QUOTA: usize = 10;
-pub const CLOUD_QUOTA: usize = 1;
+pub const CLOUD_QUOTA: usize = 8;
 pub const MAX_ONLINE_WORD_BYTES: usize = 4_096;
 const EXISTING_WORD_LINEAR_SCAN_LIMIT: usize = 64;
 
@@ -56,35 +56,51 @@ pub fn replace_online_candidate_batch(
     if source == CandidateSource::AiSuggestion {
         // 新的 AI 批次替换掉之前的 AI 行；旧版本留下的占位行（来源 12）也一并去掉。
         list.retain(|item| !item.source.holds_ai_seat());
-    } else {
-        list.retain(|item| {
-            item.source != source
-                && !(source == CandidateSource::CloudSuggestion
-                    && item.source == CandidateSource::CloudPending)
-        });
-    }
-    let new_count = mark_existing_online_words(list, &mut unique, unique_count);
-    list.reserve(new_count);
-    let words = unique.into_iter().flatten();
-    if source == CandidateSource::AiSuggestion {
-        list.extend(words.map(|word| WordItem::new(key, word, 1, source, "")));
-        return true;
-    }
-    // 回包里的词全部已在本地列表时仍保留云席位，避免“回答到达但没有可见云词”再次挤动本地候选。
-    if source == CandidateSource::CloudSuggestion
-        && new_count == 0
-        && pending_index.flatten().is_some()
-    {
-        let index = pending_index
-            .flatten()
-            .expect("pending cloud seat was found")
-            .min(list.len());
-        list.insert(
-            index,
-            WordItem::new(key, "☁", 0, CandidateSource::CloudPending, ""),
+        let new_count = mark_existing_online_words(list, &mut unique, unique_count);
+        list.reserve(new_count);
+        list.extend(
+            unique
+                .into_iter()
+                .flatten()
+                .map(|word| WordItem::new(key, word, 1, source, "")),
         );
         return true;
     }
+
+    list.retain(|item| {
+        item.source != CandidateSource::CloudSuggestion
+            && item.source != CandidateSource::CloudPending
+    });
+    let slot0_word = list
+        .first()
+        .filter(|item| !item.source.holds_ai_seat())
+        .map(|item| item.word.as_str());
+    let chosen = unique[..unique_count]
+        .iter()
+        .flatten()
+        .copied()
+        .find(|word| Some(*word) != slot0_word);
+
+    let Some(chosen) = chosen else {
+        if let Some(pending) = pending_index.flatten() {
+            let index = pending.min(list.len());
+            list.insert(
+                index,
+                WordItem::new(key, "☁", 0, CandidateSource::CloudPending, ""),
+            );
+        }
+        return true;
+    };
+
+    if let Some(buried) = list
+        .iter()
+        .enumerate()
+        .skip(usize::from(slot0_word.is_some()))
+        .find_map(|(i, item)| (item.word == chosen).then_some(i))
+    {
+        list.remove(buried);
+    }
+
     // 第 1 位；列表里只有 AI 行时排在它们前面，AI 行始终在最后。
     let index = pending_index.flatten().map_or_else(
         || {
@@ -95,9 +111,7 @@ pub fn replace_online_candidate_batch(
         },
         |index| index.min(list.len()),
     );
-    for (offset, word) in words.enumerate() {
-        list.insert(index + offset, WordItem::new(key, word, 1, source, ""));
-    }
+    list.insert(index, WordItem::new(key, chosen, 1, source, ""));
     true
 }
 
@@ -513,9 +527,10 @@ mod tests {
     fn over_quota_and_invalid_batches_leave_the_list_alone() {
         let original = dictionary_list();
         let eleven: Vec<String> = (0..11).map(|index| format!("词{index}")).collect();
+        let nine_cloud: Vec<String> = (0..9).map(|index| format!("云{index}")).collect();
         let cases: Vec<(Vec<String>, CandidateSource)> = vec![
             (eleven, CandidateSource::AiSuggestion),
-            (words(&["云一", "云二"]), CandidateSource::CloudSuggestion),
+            (nine_cloud, CandidateSource::CloudSuggestion),
             (Vec::new(), CandidateSource::AiSuggestion),
             (words(&["好", ""]), CandidateSource::AiSuggestion),
             (words(&["好", "坏\n"]), CandidateSource::AiSuggestion),
@@ -608,5 +623,130 @@ mod tests {
         ));
         assert_eq!(list.len(), 11);
         assert_eq!(list.capacity(), 11);
+    }
+
+    #[test]
+    fn cloud_accepts_up_to_eight_candidates_and_displays_one_at_slot_one() {
+        let mut list = dictionary_list();
+        let eight = words(&["云1", "云2", "云3", "云4", "云5", "云6", "云7", "云8"]);
+        assert!(validate_online_candidate_batch(
+            &eight,
+            CandidateSource::CloudSuggestion
+        ));
+        assert!(replace_online_candidate_batch(
+            &mut list,
+            "ni",
+            &eight,
+            CandidateSource::CloudSuggestion
+        ));
+        assert_eq!(
+            shape(&list),
+            vec![
+                ("你", CandidateSource::Database),
+                ("云1", CandidateSource::CloudSuggestion),
+                ("尼", CandidateSource::Database),
+                ("泥", CandidateSource::Database),
+            ]
+        );
+
+        let nine = words(&["云1", "云2", "云3", "云4", "云5", "云6", "云7", "云8", "云9"]);
+        assert!(!validate_online_candidate_batch(
+            &nine,
+            CandidateSource::CloudSuggestion
+        ));
+        let before = list.clone();
+        assert!(!replace_online_candidate_batch(
+            &mut list,
+            "ni",
+            &nine,
+            CandidateSource::CloudSuggestion
+        ));
+        assert_eq!(list, before);
+    }
+
+    #[test]
+    fn cloud_never_mutates_or_duplicates_slot_zero() {
+        let mut list = dictionary_list();
+        assert!(replace_online_candidate_batch(
+            &mut list,
+            "ni",
+            &words(&["你", "云二", "云三"]),
+            CandidateSource::CloudSuggestion
+        ));
+        assert_eq!(
+            shape(&list),
+            vec![
+                ("你", CandidateSource::Database),
+                ("云二", CandidateSource::CloudSuggestion),
+                ("尼", CandidateSource::Database),
+                ("泥", CandidateSource::Database),
+            ]
+        );
+
+        let mut only_slot0 = dictionary_list();
+        assert!(replace_online_candidate_batch(
+            &mut only_slot0,
+            "ni",
+            &words(&["你"]),
+            CandidateSource::CloudSuggestion
+        ));
+        assert_eq!(
+            shape(&only_slot0),
+            vec![
+                ("你", CandidateSource::Database),
+                ("尼", CandidateSource::Database),
+                ("泥", CandidateSource::Database),
+            ]
+        );
+    }
+
+    #[test]
+    fn cloud_promotes_buried_local_candidate_to_slot_one_without_duplicates() {
+        let mut list = vec![
+            row("你", CandidateSource::Database),
+            row("尼", CandidateSource::Database),
+            row("泥", CandidateSource::Database),
+            row("拟", CandidateSource::Database),
+            row("妮", CandidateSource::Database),
+        ];
+        assert!(replace_online_candidate_batch(
+            &mut list,
+            "ni",
+            &words(&["你", "妮", "云端"]),
+            CandidateSource::CloudSuggestion
+        ));
+        assert_eq!(
+            shape(&list),
+            vec![
+                ("你", CandidateSource::Database),
+                ("妮", CandidateSource::CloudSuggestion),
+                ("尼", CandidateSource::Database),
+                ("泥", CandidateSource::Database),
+                ("拟", CandidateSource::Database),
+            ]
+        );
+
+        let mut with_pending = vec![
+            row("你", CandidateSource::Database),
+            row("☁", CandidateSource::CloudPending),
+            row("尼", CandidateSource::Database),
+            row("泥", CandidateSource::Database),
+            row("妮", CandidateSource::Database),
+        ];
+        assert!(replace_online_candidate_batch(
+            &mut with_pending,
+            "ni",
+            &words(&["妮", "云端"]),
+            CandidateSource::CloudSuggestion
+        ));
+        assert_eq!(
+            shape(&with_pending),
+            vec![
+                ("你", CandidateSource::Database),
+                ("妮", CandidateSource::CloudSuggestion),
+                ("尼", CandidateSource::Database),
+                ("泥", CandidateSource::Database),
+            ]
+        );
     }
 }
