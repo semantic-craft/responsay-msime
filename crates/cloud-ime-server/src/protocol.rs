@@ -81,6 +81,10 @@ pub struct Health {
     pub reranker_mode: &'static str,
     pub trending_terms_count: usize,
     pub cache_entries: usize,
+    pub pool_size: usize,
+    pub requests_total: u64,
+    pub latency_p50_ms: f64,
+    pub latency_p95_ms: f64,
 }
 pub fn token_digest(token: &[u8]) -> [u8; 32] {
     use sha2::Digest;

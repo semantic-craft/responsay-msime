@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+[features]
+default = []
+onnx-rerank = ["dep:msime-onnx-rerank"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
@@ -13,6 +17,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 msime-engine = { path = "../engine" }
+msime-onnx-rerank = { path = "../onnx-rerank", features = ["runtime"], optional = true }
 [dev-dependencies]
 rusqlite.workspace = true
 tempfile.workspace = true

@@ -564,6 +564,50 @@ fn sighup_refreshes_even_when_mtime_is_unchanged() {
 }
 
 #[test]
+fn health_reports_pool_metrics_and_concurrent_pool_reload() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::start(None, 220);
+    let initial = server.health();
+    assert_eq!(initial["pool_size"], 2);
+    assert_eq!(initial["reranker_mode"], "engine_native");
+    assert_eq!(initial["requests_total"], 0);
+    assert_eq!(initial["latency_p50_ms"], 0.0);
+    assert_eq!(initial["latency_p95_ms"], 0.0);
+
+    std::fs::write(&server.trending, "ni'hao\t拟好池测\t9000000\n").unwrap();
+    let wait = Instant::now();
+    while server.health()["trending_terms_count"] != 1 {
+        assert!(wait.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let server = &server;
+                scope.spawn(move || {
+                    let mut input = query("nihao");
+                    input["context"] = json!(format!("并发池{i}"));
+                    let response = server.post(input);
+                    assert_eq!(response["candidates"][0]["text"], "拟好池测", "{response}");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+
+    let after = server.health();
+    assert_eq!(after["pool_size"], 2);
+    assert_eq!(after["requests_total"], 16);
+    assert!(after["latency_p50_ms"].as_f64().unwrap() > 0.0);
+    assert!(
+        after["latency_p95_ms"].as_f64().unwrap() >= after["latency_p50_ms"].as_f64().unwrap()
+    );
+}
+
+#[test]
 fn real_lexicon_quality_and_latency() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lexicon = std::env::var_os("MSIME_LEXICON_DIR")
@@ -577,6 +621,13 @@ fn real_lexicon_quality_and_latency() {
         println!("SKIP: 未提供真实词库；合成词库验收仍运行");
         return;
     };
+    let expected_mode = if cfg!(feature = "onnx-rerank")
+        && lexicon.join("rerank-model/lm_step.ort").is_file()
+    {
+        "onnx_large"
+    } else {
+        "engine_native"
+    };
     let cases = [
         ("woyongmac", "我用Mac"),
         ("qingninlaibangwouanchang", "请您来帮我关窗"),
@@ -588,8 +639,8 @@ fn real_lexicon_quality_and_latency() {
         let mut case_times = Vec::new();
         for iteration in 0..20 {
             // 每个样本启动独立真实服务，排除引擎内部整句缓存。
-            let server = Server::start(Some(&lexicon), 120);
-            assert_eq!(server.health()["reranker_mode"], "engine_native");
+            let server = Server::start(Some(&lexicon), 220);
+            assert_eq!(server.health()["reranker_mode"], expected_mode);
             let mut input = query(pinyin);
             input["context"] = json!(format!("合成测试{iteration}"));
             let response = server.post(input);
@@ -622,6 +673,77 @@ fn real_lexicon_quality_and_latency() {
     println!("real decode (80 cold): P50={p50:.3} ms P95={p95:.3} ms");
     // Debug 只验行为，性能门禁在 release 上执行。
     if !cfg!(debug_assertions) {
-        assert!(p95 < 35.0, "P95={p95:.3} ms");
+        let budget = if expected_mode == "onnx_large" {
+            100.0
+        } else {
+            35.0
+        };
+        assert!(p95 < budget, "P95={p95:.3} ms (budget {budget:.1} ms)");
     }
+}
+
+#[cfg(feature = "onnx-rerank")]
+#[test]
+fn onnx_reranker_loads_and_reports_onnx_large() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(model_dir) = std::env::var_os("CLOUD_IME_TEST_RERANK_MODEL_DIR").map(PathBuf::from)
+    else {
+        println!("SKIP: 未提供 CLOUD_IME_TEST_RERANK_MODEL_DIR");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let lexicon = work.path().join("lexicon");
+    std::fs::create_dir(&lexicon).unwrap();
+    let db = rusqlite::Connection::open(lexicon.join("msime-pinyin.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+        INSERT INTO tbl_1_n VALUES('ni','n','你',100);
+        CREATE TABLE tbl_1_h(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+        INSERT INTO tbl_1_h VALUES('hao','h','好',100);
+        CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+        INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',1000);",
+    )
+    .unwrap();
+    msime_engine::ensure_english_schema(&lexicon.join("msime-english.db")).unwrap();
+    let trending = work.path().join("trending.tsv");
+    std::fs::write(&trending, "").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_cloud-ime-server"))
+        .args(["--listen", "127.0.0.1:0", "--trending-tsv"])
+        .arg(&trending)
+        .arg("--rerank-model-dir")
+        .arg(&model_dir)
+        .env("MSIME_LEXICON_DIR", &lexicon)
+        .env("CLOUD_IME_BEARER_TOKEN", "synthetic-test-token")
+        .env("CLOUD_IME_TIMEOUT_MS", "220")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Server {
+        child,
+        address: "127.0.0.1:0".parse().unwrap(),
+        _work: work,
+        trending,
+    };
+    let stdout = server.child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .unwrap();
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    server.address = line
+        .trim()
+        .strip_prefix("listening ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let health = server.health();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["reranker_mode"], "onnx_large");
+    assert_eq!(health["pool_size"], 2);
+    assert!(has_word(&server.post(query("nihao")), "你好"));
 }
