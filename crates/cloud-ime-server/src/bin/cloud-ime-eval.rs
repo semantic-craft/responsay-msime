@@ -273,9 +273,14 @@ fn eval_cloud(
     let per_slice = (sample_total / slice_count).max(1);
     let mut sampled: Vec<usize> = Vec::new();
     for indices in by_slice.values() {
-        let step = (indices.len() / per_slice).max(1);
-        for &idx in indices.iter().step_by(step).take(per_slice) {
-            sampled.push(idx);
+        let take_count = per_slice.min(indices.len());
+        for i in 0..take_count {
+            let pos = if take_count <= 1 {
+                0
+            } else {
+                (i * (indices.len() - 1)) / (take_count - 1)
+            };
+            sampled.push(indices[pos]);
         }
     }
 
@@ -293,13 +298,8 @@ fn eval_cloud(
         let case = &cases[idx];
         let (local_words, _) = query_local(&mut local_session, &case.pinyin, &case.context);
         let slot0 = local_words.first().cloned().unwrap_or_default();
-        let req_ctx = if case.context.is_empty() {
-            format!("eval#{n}")
-        } else {
-            format!("{}#{n}", case.context)
-        };
         let (cloud_words, srv_ms, e2e_ms) =
-            match post_cloud_http(addr, token, &case.pinyin, &req_ctx, &format!("eval-{n}")) {
+            match post_cloud_http(addr, token, &case.pinyin, &case.context, &format!("eval-{n}")) {
                 Ok(v) => v,
                 Err(_) => {
                     errors += 1;
