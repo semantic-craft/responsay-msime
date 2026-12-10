@@ -2,11 +2,14 @@
 //!
 //! The digits stay the composition: a chosen spelling only rewrites its span of digits and is remembered in `locked`, and every candidate's `pinyin` is the run of digits it consumes, so selection advances the same way whichever reading produced the row.
 
+mod fast_path;
 mod grid_exact;
 mod grid_helpcode;
 mod lenient_reading;
 mod precise;
 mod typo_prefix;
+
+use fast_path::{accept_path_row, FastCacheVersions, FastPathContext, NineKeyFastCache};
 
 use grid_exact::{fits, marks_agree};
 use grid_helpcode::GridHelpcode;
@@ -475,6 +478,10 @@ pub struct NineKeySession {
     read_only_dictionaries: bool,
     extra_dictionaries: PathBuf,
     overlay: SharedUserOverlay,
+    /// 连打跳帧延迟刷新的脏标记，见 `character_deferred` 与 `flush_deferred_refresh`。
+    dirty: bool,
+    /// 重复前缀与退格的快路径快照缓存，见 `nine_key/fast_path.rs`。
+    fast_cache: NineKeyFastCache,
 }
 
 /// 一次锁定之前的样子。
@@ -609,12 +616,15 @@ impl NineKeySession {
             read_only_dictionaries,
             extra_dictionaries,
             overlay,
+            dirty: false,
+            fast_cache: NineKeyFastCache::default(),
         }
     }
 
     pub(crate) fn on_user_overlay_changed(&mut self) {
         self.english_rows = None;
         self.rerank_cache.clear();
+        self.fast_cache.clear();
         if let Some(dictionary) = self.dictionary.as_mut() {
             dictionary.reset_cache();
         }
@@ -622,35 +632,61 @@ impl NineKeySession {
             english.clear_cache();
         }
         if self.active() {
+            self.dirty = false;
             self.refresh();
         }
     }
 
+    pub(crate) fn reset_cache(&mut self) {
+        self.english_rows = None;
+        self.rerank_cache.clear();
+        self.fast_cache.clear();
+        if let Some(dictionary) = self.dictionary.as_mut() {
+            dictionary.reset_cache();
+        }
+        if let Some(english) = self.english.as_ref() {
+            english.clear_cache();
+        }
+    }
+
     pub(crate) fn set_precise_nine_key(&mut self, enabled: bool) {
-        self.precise_nine_key = enabled;
+        if self.precise_nine_key != enabled {
+            self.precise_nine_key = enabled;
+            self.fast_cache.clear();
+        }
     }
 
     /// 笔画筛选读的 `msime-stroke.db`；空路径表示没有，`set_filter` 带笔画时报 `LANGUAGE_DICTIONARY_UNAVAILABLE`。
     pub fn set_stroke_dictionary(&mut self, path: PathBuf) {
         if self.stroke_dictionary != path {
             self.stroke = None;
+            self.fast_cache.clear();
         }
         self.stroke_dictionary = path;
     }
 
     /// 和 26 键共用的 emoji、颜文字混排开关；与英文选项一样只在建会话时设置。
     pub fn set_mixed_expressive(&mut self, options: MixedExpressiveOptions) {
-        self.expressive = options;
+        if self.expressive != options {
+            self.expressive = options;
+            self.fast_cache.clear();
+        }
     }
 
     /// 调频方式，`Session::set_frequency_adjustment` 换掉 26 键的同时换这里；从下一次选择起生效。
     pub fn set_frequency(&mut self, frequency: FrequencyAdjustmentOptions) {
-        self.frequency = frequency;
+        if self.frequency != frequency {
+            self.frequency = frequency;
+            self.fast_cache.clear();
+        }
     }
 
     /// 候选混输总开关（`SessionOptions::mixed_candidates`）；与英文选项一样只在建会话时设置。
     pub fn set_mixed_candidates_enabled(&mut self, enabled: bool) {
-        self.mixed_candidates_enabled = enabled;
+        if self.mixed_candidates_enabled != enabled {
+            self.mixed_candidates_enabled = enabled;
+            self.fast_cache.clear();
+        }
     }
 
     pub fn set_english_mixed_candidates(&mut self, enabled: bool) {
@@ -658,6 +694,7 @@ impl NineKeySession {
             return;
         }
         self.english_options.mixed_candidates = enabled;
+        self.fast_cache.clear();
         if self.active() {
             self.refresh();
         }
@@ -666,6 +703,7 @@ impl NineKeySession {
     /// 数字正好拼出 `riqi`、`sj` 这类关键词时，把当前日期、时间、星期或农历接在对应的词后面，见 `local::date_time::insert_inline_date_time`；`None` 关掉。与 emoji 选项一样只在建会话时设置，测试换时钟时再设一次。
     pub fn set_inline_date_time(&mut self, clock: Option<LocalClock>) {
         self.inline_date_time = clock;
+        self.fast_cache.clear();
     }
 
     /// 和 26 键共用的句子联想设置（#6059）。与英文选项一样只在建会话时设置；词库已经打开时同步给它，组字中则按新设置重排候选。
@@ -679,6 +717,7 @@ impl NineKeySession {
         }
         self.sentence_association = association.clone();
         self.sentence_alternatives = alternatives;
+        self.fast_cache.clear();
         if !association.neural_keyboard {
             self.keyboard = None;
             self.rerank_cache.clear();
@@ -699,6 +738,7 @@ impl NineKeySession {
             return;
         }
         self.first_page_rows = rows;
+        self.fast_cache.clear();
         if let Some(dictionary) = self.dictionary.as_mut() {
             dictionary.set_first_page_rows(rows);
         }
@@ -709,7 +749,10 @@ impl NineKeySession {
 
     /// 与 26 键的 `InputSession::set_personal_context_enabled` 一起设置：关掉后九键选中的词不再记进个人上下文模型。
     pub fn set_personal_context_enabled(&mut self, enabled: bool) {
-        self.personal_context = enabled;
+        if self.personal_context != enabled {
+            self.personal_context = enabled;
+            self.fast_cache.clear();
+        }
     }
 
     pub(crate) fn set_mark_learned_words_user_inserted(&mut self, enabled: bool) {
@@ -727,6 +770,7 @@ impl NineKeySession {
     pub fn set_learning_enabled(&mut self, enabled: bool) {
         self.learning = enabled;
         self.personal_context = enabled;
+        self.fast_cache.clear();
         self.reset_phrase();
         if self.active() {
             self.refresh();
@@ -739,6 +783,7 @@ impl NineKeySession {
         if self.rescoring_context != trimmed {
             self.rescoring_context.clear();
             self.rescoring_context.push_str(trimmed);
+            self.fast_cache.clear();
         }
     }
 
@@ -777,6 +822,7 @@ impl NineKeySession {
             return;
         }
         self.english_only = english_only;
+        self.fast_cache.clear();
         self.refresh();
     }
 
@@ -784,7 +830,58 @@ impl NineKeySession {
     pub fn set_grid(&mut self, grid: KeyGrid) {
         self.command(Command::Cancel);
         self.sentence_seeds.clear();
+        self.fast_cache.clear();
         self.grid = grid;
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    pub(crate) fn can_defer_digit(&self, digit: u8) -> bool {
+        self.helpcode.is_none() && self.digits.len() < DIGIT_LIMIT && self.grid.is_code(digit)
+    }
+
+    /// 仅追加九键组码并推迟候选刷新；与 `character` 保持相同的编辑与切分状态演进。
+    pub(crate) fn character_deferred(&mut self, digit: u8) {
+        debug_assert!(self.can_defer_digit(digit));
+        self.insert_digit_without_refresh(digit);
+        self.candidates.clear();
+        self.contests.clear();
+        self.reading.clear();
+        self.spellings.clear();
+        self.completions_discounted = false;
+        self.dirty = true;
+    }
+
+    pub(crate) fn flush_deferred_refresh(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        self.refresh();
+        true
+    }
+
+    fn insert_digit_without_refresh(&mut self, digit: u8) {
+        let caret = self.caret_position();
+        self.unlock_from(caret);
+        if caret == self.locked_length() {
+            // 插在选了首字母的那一位前面：新数字成了下一个音节的开头，首字母是给原来那一位选的。
+            self.initial = None;
+        }
+        self.digits.insert(caret, char::from(digit));
+        // 光标前紧挨着的切分留在新数字前面（`94'|26` 打 5 是 `94'5|26`），光标后的切分随数字后移。
+        for split in &mut self.splits {
+            if *split > caret {
+                *split += 1;
+            }
+        }
+        self.set_caret(caret + 1);
     }
 
     /// `2`..=`9`；到 `DIGIT_LIMIT` 个数字时按 `NINE_KEY_DIGIT_LIMIT` 处理（运行时会先用 `limit_pick_ready` 判断能不能替用户选掉首选再接着打）。组字中按 `'` 在光标处切开音节；在同一处再切一次，或者紧跟在锁定的拼写之后切，都没有作用。光标在数字中间时数字插在光标处，光标落在锁定的拼写里时从那个音节起解除锁定。
@@ -821,20 +918,8 @@ impl NineKeySession {
             return KeyResult::handled()
                 .with_diagnostic(Some(diagnostics::NINE_KEY_DIGIT_LIMIT.to_string()));
         }
-        let caret = self.caret_position();
-        self.unlock_from(caret);
-        if caret == self.locked_length() {
-            // 插在选了首字母的那一位前面：新数字成了下一个音节的开头，首字母是给原来那一位选的。
-            self.initial = None;
-        }
-        self.digits.insert(caret, char::from(digit));
-        // 光标前紧挨着的切分留在新数字前面（`94'|26` 打 5 是 `94'5|26`），光标后的切分随数字后移。
-        for split in &mut self.splits {
-            if *split > caret {
-                *split += 1;
-            }
-        }
-        self.set_caret(caret + 1);
+        self.insert_digit_without_refresh(digit);
+        self.dirty = false;
         self.refresh();
         KeyResult::handled()
     }
@@ -1070,6 +1155,7 @@ impl NineKeySession {
         }
         self.consume(selected_pinyin_length);
         if self.learning {
+            self.fast_cache.clear();
             let (learned, stored) =
                 self.learn_selection(selected_source, &selected_canonical_pinyin, &selected_word);
             diagnostic = diagnostic.or(learned);
@@ -1308,6 +1394,7 @@ impl NineKeySession {
 
     /// 结束这次组字：数字连同锁定、撤销记录、切分、首字母、光标和正在拼的词一起清掉。
     fn clear_composition(&mut self) {
+        self.dirty = false;
         self.helpcode = None;
         self.path_scratch.pages.clear();
         // 选词学习可能刚改了英文权重。
@@ -1385,6 +1472,7 @@ impl NineKeySession {
         if diagnostic.is_none() {
             diagnostic = self.remember_manual_pin(&selected.word);
         }
+        self.fast_cache.clear();
         self.refresh();
         // 首页里的补全按权重的几分之一和完整读法比，置顶写进去的权重（最重的权重再加一点）越不过完整读法；这时同 `replaces_recent` 一样固定到第 1 位。
         if diagnostic.is_none()
@@ -1433,6 +1521,7 @@ impl NineKeySession {
         if let Some(dictionary) = self.dictionary.as_mut() {
             dictionary.reset_cache();
         }
+        self.fast_cache.clear();
         self.refresh();
         KeyResult::handled()
     }
@@ -1471,6 +1560,7 @@ impl NineKeySession {
                 .err()
                 .map(|_| diagnostics::NINE_KEY_POSITION_NOT_PERSISTED.to_string())
         };
+        self.fast_cache.clear();
         self.refresh();
         KeyResult::handled().with_diagnostic(diagnostic)
     }
@@ -1571,7 +1661,81 @@ impl NineKeySession {
         }
     }
 
+    fn fast_cache_versions(&self) -> Option<FastCacheVersions> {
+        let dictionary = self.dictionary.as_ref()?;
+        let (data_version, personal_version, dict_cache_generation) =
+            dictionary.fast_cache_versions();
+        Some(FastCacheVersions {
+            data_version,
+            personal_version,
+            dict_cache_generation,
+            position_generation: positions::generation(),
+        })
+    }
+
+    pub(crate) fn deferred_snapshot(&self) -> SessionSnapshot {
+        let locked_length = self.locked_length();
+        let locked_preedit_length = self
+            .locked
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(self.locked.len().saturating_sub(1));
+        let mut preedit = String::with_capacity(
+            locked_preedit_length
+                .saturating_add(self.digits.len().saturating_sub(locked_length))
+                .saturating_add(self.splits.len())
+                .saturating_add(usize::from(
+                    self.active() && locked_length < self.digits.len() && !self.locked.is_empty(),
+                )),
+        );
+        for (index, spelling) in self.locked.iter().enumerate() {
+            if index != 0 {
+                preedit.push('\'');
+            }
+            preedit.push_str(spelling);
+        }
+        if self.active() && locked_length < self.digits.len() {
+            if !preedit.is_empty() {
+                preedit.push('\'');
+            }
+            let mut start = locked_length;
+            for &split in &self.splits {
+                preedit.push_str(&self.digits[start..split]);
+                preedit.push('\'');
+                start = split;
+            }
+            preedit.push_str(&self.digits[start..]);
+            if let Some(initial) = self.initial {
+                let at = locked_preedit_length + usize::from(!self.locked.is_empty());
+                let mut initial_text = [0; 4];
+                let initial_text = char::from(initial.letter).encode_utf8(&mut initial_text);
+                preedit.replace_range(at..=at, initial_text);
+            }
+        }
+        SessionSnapshot {
+            prediction: false,
+            scheme: if matches!(
+                self.grid,
+                KeyGrid::FourteenKeyShuangpin(_) | KeyGrid::EighteenKeyShuangpin(_)
+            ) {
+                SchemeType::Shuangpin
+            } else {
+                SchemeType::Quanpin
+            },
+            local_mode: LocalInputMode::None,
+            dedicated_english: self.english_only,
+            preedit,
+            editing_text: self.digits.clone(),
+            caret_position: self.caret_position(),
+            nine_key_single_character: self.single_character,
+            nine_key_strokes: self.strokes.clone(),
+            ..SessionSnapshot::default()
+        }
+    }
+
     fn refresh(&mut self) {
+        self.dirty = false;
         self.candidates.clear();
         self.contests.clear();
         self.reading.clear();
@@ -1600,18 +1764,58 @@ impl NineKeySession {
         }
         // 每个锁定都有一条撤销记录，哪怕是作废的。
         self.lock_undo.resize_with(self.locked.len(), || None);
-        let grid = self.grid;
-        let precise = self.precise();
-        let table = grid.spelling_table();
         let locked_length = self.locked_length();
         let remaining = remaining_digits(&self.digits, locked_length);
+        let initial = self.initial.map(|initial| initial.letter);
+        let grid = self.grid;
+        let filtering_now = self.single_character || !self.strokes.is_empty();
+        let has_date_time_keyword = self.inline_date_time.is_some()
+            && self.mixed_candidates_enabled
+            && initial.is_none()
+            && !filtering_now
+            && inline_date_time_keyword(|keyword| {
+                keyword_spells_digits(grid, keyword, &self.digits)
+            })
+            .is_some();
+        let cacheable = self.read_only_dictionaries
+            && !remaining.is_empty()
+            && self.helpcode.is_none()
+            && !has_date_time_keyword;
+        let seeded_key = remaining.len() >= SEEDED_TRUNCATE_DIGITS
+            && self.locked.is_empty()
+            && self.splits.is_empty()
+            && initial.is_none()
+            && !self.sentence_seeds.is_empty();
+        if cacheable {
+            let versions = self.fast_cache_versions();
+            if self.fast_cache.sync_versions(versions) {
+                if let Some(entry) = self.fast_cache.get(
+                    &self.digits,
+                    &self.locked,
+                    &self.splits,
+                    initial,
+                    self.single_character,
+                    &self.strokes,
+                    seeded_key,
+                ) {
+                    self.candidates.clone_from(&entry.candidates);
+                    self.spellings.clone_from(&entry.spellings);
+                    self.reading.clone_from(&entry.reading);
+                    self.contests.clone_from(&entry.contests);
+                    self.sentence_seeds.clone_from(&entry.sentence_seeds);
+                    self.completions_discounted = entry.completions_discounted;
+                    return;
+                }
+            }
+        }
+        let precise = self.precise();
+        let table = grid.spelling_table();
         let unlocked_digit_count = remaining.len();
         let mut split_offsets = [0usize; DIGIT_LIMIT];
         for (index, split) in self.splits.iter().enumerate() {
             split_offsets[index] = split - locked_length;
         }
         let splits = &split_offsets[..self.splits.len()];
-        let initial = self.initial.map(|initial| initial.letter);
         let starts_right =
             |piece: &str| initial.is_none_or(|letter| piece.as_bytes().first() == Some(&letter));
         let dictionary_options = self.dictionary_options();
@@ -1722,12 +1926,50 @@ impl NineKeySession {
                 grid,
                 KeyGrid::NineKey | KeyGrid::FourteenKey | KeyGrid::EighteenKey
             );
+        let use_fast_path = self.read_only_dictionaries
+            && !precise
+            && self.fuzzy.rules == 0
+            && (self.sentence_association.word_lattice
+                || !self.sentence_association.collocation_rerank);
+        let mut queried_prefixes = use_fast_path.then(|| HashMap::with_capacity(64));
         for (index, path) in alternatives.iter().enumerate() {
             append_path_key(&mut key, &locked_key, path);
             if key.is_empty() || !query_key_is_new(&alternatives, index, &key, queried.as_ref()) {
                 continue;
             }
             let full_len = self.locked.len() + path.len();
+            if let Some(prefix_map) = queried_prefixes.as_mut() {
+                let ctx = FastPathContext {
+                    grid,
+                    window,
+                    locked_key: &locked_key,
+                    locked_len_syllables: self.locked.len(),
+                    full_len,
+                    initial,
+                    single_char_only: self.single_character_only,
+                    prefer_exact,
+                    initials_lead,
+                };
+                dictionary.visit_nine_key_path(
+                    self.locked.as_slice(),
+                    path,
+                    &key,
+                    prefix_map,
+                    |item| {
+                        accept_path_row(
+                            item,
+                            &ctx,
+                            &mut covered_digits,
+                            &mut candidates,
+                            &mut leading,
+                        );
+                    },
+                );
+                if let Some(seen) = queried.as_mut() {
+                    seen.insert(key.clone());
+                }
+                continue;
+            }
             let accepts_reading = |candidate: &WordItem, cached: bool| {
                 let word = candidate.word.as_str();
                 let pinyin = candidate.pinyin.as_str();
@@ -2090,6 +2332,26 @@ impl NineKeySession {
             }
         } else {
             self.append_key_choices(locked_length);
+        }
+        if cacheable && !crate::session::cancellation::cancelled() {
+            if let Some(versions) = self.fast_cache_versions() {
+                self.fast_cache.insert(
+                    versions,
+                    &self.digits,
+                    &self.locked,
+                    &self.splits,
+                    initial,
+                    self.single_character,
+                    &self.strokes,
+                    seeded_key,
+                    &self.candidates,
+                    &self.spellings,
+                    &self.reading,
+                    &self.contests,
+                    &self.sentence_seeds,
+                    self.completions_discounted,
+                );
+            }
         }
     }
 
@@ -2884,6 +3146,7 @@ fn open_dictionary(paths: &RuntimePaths, options: DictionaryOptions) -> QuanpinD
         options.overlay,
         &options.extra_dictionaries,
     );
+    dictionary.configure_nine_key_caches();
     dictionary.set_sentence_association(options.association);
     dictionary.set_sentence_alternatives(options.alternatives);
     dictionary.set_first_page_rows(options.first_page_rows);

@@ -935,11 +935,17 @@ impl PinyinDatabase {
             let fetch = table_limit.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
             let mut layered = false;
             let mut base = if self.has_mmap() {
-                let mut base: Vec<_> = self
-                    .mmap
-                    .iter()
-                    .flat_map(|mmap| codes.iter().flat_map(|code| mmap.jianpin(table, code)))
-                    .collect();
+                let unbounded = self.extra_mmap.is_some() || self.needs_unbounded_overlay(overlay);
+                let mut base: Vec<_> = if unbounded {
+                    self.mmap
+                        .iter()
+                        .flat_map(|mmap| codes.iter().flat_map(|code| mmap.jianpin(table, code)))
+                        .collect()
+                } else {
+                    self.mmap
+                        .as_ref()
+                        .map_or_else(Vec::new, |mmap| mmap.jianpin_top(table, codes, fetch))
+                };
                 layered = self.extra_mmap.as_ref().is_some_and(|extra| {
                     merge_layered_rows(
                         &mut base,
@@ -949,7 +955,7 @@ impl PinyinDatabase {
                             .collect(),
                     )
                 });
-                if !layered {
+                if !layered && unbounded {
                     base.sort_by_key(|r| std::cmp::Reverse(r.weight));
                 }
                 base
@@ -1232,20 +1238,21 @@ impl PinyinDatabase {
         let fetch = limit.saturating_add(overlay.map_or(0, |o| o.deleted.len()));
         let mut layered = false;
         let mut rows = if self.has_mmap() {
-            let exact;
-            let upper = match upper {
-                Some(upper) => upper,
-                None => {
-                    exact = format!("{lower}\0");
-                    &exact
-                }
+            let unbounded = self.extra_mmap.is_some()
+                || distinct_values
+                || self.needs_unbounded_overlay(overlay);
+            let mmap_limit = if unbounded { usize::MAX } else { fetch };
+            let mut rows = match (self.mmap.as_ref(), upper) {
+                (None, _) => Vec::new(),
+                (Some(mmap), None) => mmap.exact(table, lower, mmap_limit),
+                (Some(mmap), Some(upper)) => mmap.range_limited(table, lower, upper, mmap_limit),
             };
-            let mut rows = self
-                .mmap
-                .as_ref()
-                .map_or_else(Vec::new, |mmap| mmap.range(table, lower, upper));
             if let Some(extra) = &self.extra_mmap {
-                layered = merge_layered_rows(&mut rows, extra.range(table, lower, upper));
+                let extra_rows = match upper {
+                    None => extra.exact(table, lower, usize::MAX),
+                    Some(upper) => extra.range(table, lower, upper),
+                };
+                layered = merge_layered_rows(&mut rows, extra_rows);
             }
             rows
         } else if let Some(upper) = upper {

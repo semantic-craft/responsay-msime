@@ -25,6 +25,9 @@ use crate::lattice::decode::{
     decode_pinned, BeamPrefixCache, BeamResume, BigramMemo, PinnedSpan, SentenceNgramTables,
     TypoSentence, SENTENCE_PATHS,
 };
+use crate::lattice::fast_decode::{
+    decode_lattice_fast, FastBeamPrefixCache, FastBigramCache, FastSpanEdge,
+};
 use crate::lattice::merge::{
     decode_lattice, decode_lattice_borrowed, merge_decoded, merge_decoded_borrowed,
     whole_sentence_insert_position, DecodedSentences,
@@ -117,6 +120,12 @@ const LONG_CORRECTED_TYPO_SEGMENTS: usize = 8;
 /// Positive lead margin required for a secondary lattice typo on an already-corrected cut to displace its literal sentence at slot 0.
 const CORRECTED_CUT_TYPO_LEAD_MARGIN: f64 = 1.0;
 
+/// 九键直通路径返回的原始行：词典行只借用行缓存，整句行移交所有权。
+pub(crate) enum NineKeyPathRow<'a> {
+    Dict(&'a DictRow, &'a str),
+    Sentence(WordItem),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SentenceTypoMode {
     Disabled,
@@ -190,6 +199,14 @@ struct CachedLatticeSpan {
     span_limit: usize,
     span: String,
     rows: Vec<DictRow>,
+}
+
+/// 九键只读直通路径预计算的跨度图边缓存项（免去重复 `ln()` 与粗俗词二分）。
+#[derive(Clone)]
+struct CachedFastSpan {
+    span_limit: usize,
+    span: String,
+    edges: Vec<FastSpanEdge>,
 }
 
 enum ColdRows {
@@ -293,6 +310,13 @@ pub struct QuanpinDictionary {
     sentence_decode_cache: FifoCache<String, CachedDecode>,
     /// 最近几张整句图的非末列束状态，没命中 `sentence_decode_cache` 的解码从共用前缀的那张图接着解（`BeamPrefixCache`）。与 `sentence_decode_cache` 一起清空，个人模型版本另在每张存档里核对。
     beam_prefixes: BeamPrefixCache,
+    /// 九键只读直通解码专用的定长直映二元缓存、借用前缀束缓存与预计算跨度缓存；普通 26 键会话为 `None`（零额外内存）。
+    fast_bigram: Option<FastBigramCache>,
+    fast_beam_prefixes: Option<FastBeamPrefixCache>,
+    fast_span_cache: Option<FifoCache<u64, CachedFastSpan>>,
+    /// 九键直通路径复用的音节与跨度哈希缓冲，避免每条切分重复申请容器。
+    nine_key_segments: Vec<String>,
+    fast_span_hashes: Vec<u64>,
     rerankers: Vec<NeuralReranker>,
     /// 拼整句时给前缀打分的模型（`QueryRequest::sentence_scorer`），见 `lattice::decode::BeamModel`。换了就清掉整句缓存。
     sentence_scorer: crate::ordering::SentenceScorerHandle,
@@ -325,6 +349,7 @@ pub struct QuanpinDictionary {
     touch_tuning: TouchTuning,
     lead_allowed: bool,
     overlay: SharedUserOverlay,
+    cache_generation: u64,
 }
 
 impl QuanpinDictionary {
@@ -407,6 +432,11 @@ impl QuanpinDictionary {
             bigram_memo: RefCell::default(),
             sentence_decode_cache: FifoCache::new(SENTENCE_DECODE_CACHE_CAPACITY / scale),
             beam_prefixes: BeamPrefixCache::default(),
+            fast_bigram: None,
+            fast_beam_prefixes: None,
+            fast_span_cache: None,
+            nine_key_segments: Vec::new(),
+            fast_span_hashes: Vec::new(),
             rerankers: Vec::new(),
             sentence_scorer: Default::default(),
             beam_model_memo: RefCell::default(),
@@ -429,6 +459,7 @@ impl QuanpinDictionary {
             touch_tuning: TouchTuning::default(),
             lead_allowed: false,
             overlay,
+            cache_generation: 0,
         };
         dictionary.reset_cache_if_database_changed();
         dictionary
@@ -514,6 +545,294 @@ impl QuanpinDictionary {
         result
     }
 
+    /// 九键专用词库在只读 mmap 下适度放宽跨度、整句与单段行缓存，避免单次刷新 24 条切分互相驱逐，
+    /// 同时把常驻内存控制在 ~1.5 MiB 内，不影响 26 键只读会话的内存门槛。
+    pub(crate) fn configure_nine_key_caches(&mut self) {
+        if !self.database.has_mmap() {
+            return;
+        }
+        self.cache = FifoCache::new(128);
+        self.series_cache = FifoCache::new(32);
+        self.segmentation_cache = FifoCache::new(64);
+        self.resolution_cache = FifoCache::new(64);
+        self.lattice_span_cache = FifoCache::new(1024);
+        self.segment_row_cache = FifoCache::new(256);
+        self.sentence_decode_cache = FifoCache::new(256);
+        self.fast_bigram = Some(FastBigramCache::default());
+        self.fast_beam_prefixes = Some(FastBeamPrefixCache::default());
+        self.fast_span_cache = Some(FifoCache::new(1024));
+    }
+
+    /// 九键只读直通路径查询的回调条目：词典原始行只借用缓存，整句行移交所有权。
+    pub(crate) fn visit_nine_key_path(
+        &mut self,
+        locked: &[String],
+        path: &[String],
+        key: &str,
+        queried_prefixes: &mut HashMap<String, usize>,
+        mut visit: impl FnMut(NineKeyPathRow<'_>),
+    ) {
+        if key.is_empty() || cancellation::cancelled() {
+            return;
+        }
+        let _stage = (self.database.has_mmap() && cancellation::is_active())
+            .then(|| cancellation::Scope::phase(2));
+        if cancellation::cancelled() {
+            return;
+        }
+        self.current_autocorrect_types = 0;
+        self.validate_row_caches();
+        let mut segments = std::mem::take(&mut self.nine_key_segments);
+        let total_segments = locked.len() + path.len();
+        segments.truncate(total_segments);
+        for (idx, src) in locked.iter().chain(path.iter()).enumerate() {
+            if let Some(dst) = segments.get_mut(idx) {
+                dst.clear();
+                dst.push_str(src);
+            } else {
+                segments.push(src.clone());
+            }
+        }
+        let mut normalized = false;
+        for segment in &mut segments {
+            let before_len = segment.len();
+            let before_second = segment.as_bytes().get(1).copied();
+            normalize_umlaut_aliases(std::slice::from_mut(segment));
+            if segment.len() != before_len || segment.as_bytes().get(1).copied() != before_second {
+                normalized = true;
+            }
+        }
+        let normalized_owned = normalized.then(|| join_segments(&segments));
+        let full_key = normalized_owned.as_deref().unwrap_or(key);
+
+        let mut partial_segmentation = full_key;
+        let mut emitted_rows = 0usize;
+        let mut skipped_prefix_rows = 0usize;
+        for count in (1..=segments.len()).rev() {
+            if cancellation::cancelled() {
+                self.nine_key_segments = segments;
+                return;
+            }
+            if count < segments.len() {
+                partial_segmentation = partial_segmentation
+                    .rsplit_once('\'')
+                    .map_or("", |(prefix, _)| prefix);
+            }
+            if let Some(&prev_count) = queried_prefixes.get(partial_segmentation) {
+                skipped_prefix_rows = skipped_prefix_rows.saturating_add(prev_count);
+                continue;
+            }
+            let partial = &segments[..count];
+            let rows = self.cached_segment_rows(partial, partial_segmentation);
+            let row_count = rows.len();
+            for row in rows {
+                visit(NineKeyPathRow::Dict(row, partial_segmentation));
+            }
+            emitted_rows = emitted_rows.saturating_add(row_count);
+            queried_prefixes.insert(partial_segmentation.to_owned(), row_count);
+        }
+
+        if segments.len() >= 2 && Self::lattice_accepts_incomplete_segments(&segments) {
+            let mut sentence_rows = Vec::new();
+            if self.fast_bigram.is_some()
+                && self.fast_beam_prefixes.is_some()
+                && self.fast_span_cache.is_some()
+                && self.rerankers.is_empty()
+                && self.sentence_scorer.0.is_none()
+                && (self.collocation_db.is_none()
+                    || self.sentence_association.collocation_weight == 0.0)
+            {
+                self.merge_nine_key_sentences_fast(&mut sentence_rows, full_key, &segments);
+            } else {
+                self.merge_sentences_with_mode(
+                    &mut sentence_rows,
+                    key,
+                    full_key,
+                    &segments,
+                    SentenceTypoMode::Disabled,
+                );
+            }
+            for item in sentence_rows {
+                visit(NineKeyPathRow::Sentence(item));
+            }
+        }
+
+        if !cancellation::cancelled()
+            && emitted_rows.saturating_add(skipped_prefix_rows) < SPARSE_FALLBACK_THRESHOLD
+        {
+            for fallback in sparse_pinyin_fallback_segments(&segments) {
+                if fallback.is_empty() {
+                    continue;
+                }
+                let fallback_segmentation = join_segments(&fallback);
+                let rows = self.cached_segment_rows(&fallback, &fallback_segmentation);
+                for row in rows {
+                    visit(NineKeyPathRow::Dict(row, &fallback_segmentation));
+                }
+            }
+        }
+        self.nine_key_segments = segments;
+    }
+
+    /// 九键只读直通整句解码：使用零拷贝借用图、直映二元缓存与借用前缀束缓存。
+    fn merge_nine_key_sentences_fast(
+        &mut self,
+        result: &mut Vec<WordItem>,
+        typed: &str,
+        segments: &[String],
+    ) {
+        if cancellation::stage1() || cancellation::cancelled() {
+            return;
+        }
+        if !self.sentence_association.word_lattice {
+            return;
+        }
+        let personal = Arc::clone(&self.personal);
+        let model = personal.model();
+        let mut options = self.sentence_tables.options(self.sentence_alternatives);
+        options.nbest = options.nbest.max(self.sentence_pool);
+        options.include_lattice_best = true;
+        options.include_collocation_best = false;
+        options.show_next_on_duplicate = self.sentence_association.show_next_on_duplicate;
+        options.personal = Some(&*model);
+        options.opens_sentence = crate::lattice::decode::opens_sentence(&self.rescoring_context);
+
+        let personal_version = personal.version();
+        let decode_key = sentence_decode_key_with_touch(
+            segments,
+            0,
+            SentenceTypoMode::Disabled,
+            options.opens_sentence,
+            None,
+            None,
+        );
+        let cached = self
+            .sentence_decode_cache
+            .get_ref(&decode_key)
+            .filter(|cached| cached.personal_version == personal_version);
+        if let Some(cached) = cached {
+            merge_decoded_borrowed(
+                result,
+                segments,
+                typed,
+                &options,
+                &mut self.rerankers,
+                &self.rescoring_context,
+                &cached.decoded,
+            );
+        } else {
+            let span_limit = options.span_limit;
+            let max_len = options.max_phrase_syllables.max(1);
+            let span_count = lattice_span_count(segments.len(), max_len);
+            let fast_cap = self.fast_span_cache.as_ref().map_or(0, FifoCache::capacity);
+            let paths = if span_count <= fast_cap {
+                let fast_spans = self.fast_span_cache.as_mut().expect("fast span cache");
+                let mut hashes = std::mem::take(&mut self.fast_span_hashes);
+                warm_fast_span_cache(
+                    &self.database,
+                    fast_spans,
+                    segments,
+                    span_limit,
+                    max_len,
+                    &options,
+                    &mut hashes,
+                );
+                let fast_spans = self.fast_span_cache.as_ref().expect("fast span cache");
+                let mut hash_cursor = 0usize;
+                let mut lookup = |start: usize, end: usize| -> &[FastSpanEdge] {
+                    let hash = hashes[hash_cursor];
+                    hash_cursor += 1;
+                    let span = &segments[start..end];
+                    fast_spans
+                        .get_ref(&hash)
+                        .filter(|cached| {
+                            cached.span_limit == span_limit && span_key_matches(&cached.span, span)
+                        })
+                        .map_or(&[], |cached| cached.edges.as_slice())
+                };
+                let bigram_cache = self.fast_bigram.as_mut().expect("fast bigram initialized");
+                let beam_cache = self
+                    .fast_beam_prefixes
+                    .as_mut()
+                    .expect("fast beam cache initialized");
+                let decoded_paths = decode_lattice_fast(
+                    segments,
+                    &mut lookup,
+                    &options,
+                    bigram_cache,
+                    beam_cache,
+                    personal_version,
+                );
+                self.fast_span_hashes = hashes;
+                decoded_paths
+            } else {
+                let database = &self.database;
+                let lattice_spans = &mut self.lattice_span_cache;
+                let mut lookup = |span: &[String]| {
+                    cached_lattice_span(database, lattice_spans, span, span_limit)
+                };
+                let mut resume = BeamResume {
+                    syllables: segments,
+                    cache: &mut self.beam_prefixes,
+                    personal_version,
+                };
+                decode_lattice(segments, &mut lookup, &options, None, Some(&mut resume))
+                    .map(|decoded| decoded.paths)
+                    .unwrap_or_default()
+            };
+            let decoded = DecodedSentences { paths, typo: None };
+            if !cancellation::cancelled() {
+                self.sentence_decode_cache.insert(
+                    decode_key,
+                    CachedDecode {
+                        personal_version,
+                        decoded: decoded.clone(),
+                    },
+                );
+            }
+            merge_decoded(
+                result,
+                segments,
+                typed,
+                &options,
+                &mut self.rerankers,
+                &self.rescoring_context,
+                decoded,
+            );
+        }
+    }
+
+    /// 借用或填充 `segment_row_cache`，供九键零拷贝直通路径使用。
+    fn cached_segment_rows(&mut self, segments: &[String], segmentation: &str) -> &[DictRow] {
+        if segments.len() == 1 && segments[0].len() == 1 {
+            let key_bytes = [1, segments[0].as_bytes()[0]];
+            let cache_key =
+                std::str::from_utf8(&key_bytes).expect("单字节音节与缓存前缀必须是 ASCII");
+            if self.segment_row_cache.get_ref_by(cache_key).is_none() {
+                let rows = self
+                    .database
+                    .query_initial(&segments[0], INITIAL_CANDIDATE_LIMIT);
+                self.segment_row_cache
+                    .insert(format!("\u{1}{}", segments[0]), rows);
+            }
+            return self
+                .segment_row_cache
+                .get_ref_by(cache_key)
+                .map_or(&[], Vec::as_slice);
+        }
+        if self.segment_row_cache.get_ref_by(segmentation).is_none() {
+            let rows = self.database.query_segments_keyed_flat(
+                segments,
+                UNLIMITED_ROWS,
+                QuerySource::Quanpin,
+            );
+            self.segment_row_cache.insert(segmentation.to_owned(), rows);
+        }
+        self.segment_row_cache
+            .get_ref_by(segmentation)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// 九键同步借用完整行筛选；只有核对失效后的系列热页允许提前排名。
     pub(crate) fn query_filtered_rows(
         &mut self,
@@ -528,8 +847,16 @@ impl QuanpinDictionary {
             rows.retain(|row| keep(row, false));
             return rows;
         }
-        let mut result =
-            self.query_exact_projected(raw, segmentation, 0, ColdRows::Borrow, |rows, cached| {
+        // 九键经 `query_filtered_rows` 逐切分查询：只读 mmap 下跳过阶段一重复快查，仍保持阶段二协作取消。
+        let _stage = (self.database.has_mmap() && cancellation::is_active())
+            .then(|| cancellation::Scope::phase(2));
+        let mut result = self.query_exact_full(
+            raw,
+            segmentation,
+            0,
+            ColdRows::Borrow,
+            |_| {},
+            |rows, cached| {
                 match rows {
                     Cow::Owned(mut rows) => {
                         rows.retain(|row| keep(row, cached));
@@ -558,7 +885,11 @@ impl QuanpinDictionary {
                         ProjectedRows::Selected(result)
                     }
                 }
-            });
+            },
+        );
+        if cancellation::cancelled() {
+            return result;
+        }
         mark_autocorrect_candidates(
             &mut result,
             raw,
@@ -937,7 +1268,7 @@ impl QuanpinDictionary {
         self.cache.clear();
         self.series_cache.clear();
         self.sentence_decode_cache.clear();
-        self.beam_prefixes.clear();
+        self.clear_beam_prefixes();
     }
 
     /// 整句读法条数下限（[`crate::Session::set_sentence_pool`]）。改了就清掉按旧条数解出、拼好的整句和整条答案，同 `set_sentence_alternatives`；按切分查出的词库行与它无关，留着。
@@ -948,7 +1279,7 @@ impl QuanpinDictionary {
         self.sentence_pool = paths;
         self.series_cache.clear();
         self.sentence_decode_cache.clear();
-        self.beam_prefixes.clear();
+        self.clear_beam_prefixes();
     }
 
     /// 首页行数只决定补全词是按权重并进来还是接在整组末尾；改了就清掉按旧门槛组装的整条答案（照 `set_sentence_alternatives`）。`cache` 存的是按切分查出来的词库行，补全词是查完它才并进来的，所以这里动不了它，清掉只会白白丢掉 128 行、再查一次 SQLite。
@@ -1014,7 +1345,7 @@ impl QuanpinDictionary {
         self.sentence_scorer = scorer.clone();
         self.series_cache.clear();
         self.sentence_decode_cache.clear();
-        self.beam_prefixes.clear();
+        self.clear_beam_prefixes();
         if let Some(model) = &scorer.0 {
             let model = Arc::downgrade(model);
             if !self
@@ -1040,7 +1371,7 @@ impl QuanpinDictionary {
             self.touch_tuning = tuning;
             self.series_cache.clear();
             self.sentence_decode_cache.clear();
-            self.beam_prefixes.clear();
+            self.clear_beam_prefixes();
             self.personal_scored_keys.clear();
             self.resolution_cache.clear();
         }
@@ -1108,8 +1439,18 @@ impl QuanpinDictionary {
         )
     }
 
+    /// 返回九键快路径校验所需的 `(词库数据版本, 个人模型版本, 词库缓存代数)`。
+    pub(crate) fn fast_cache_versions(&self) -> (Option<i64>, u64, u64) {
+        (
+            self.database.data_version(),
+            self.personal.version(),
+            self.cache_generation,
+        )
+    }
+
     /// Clears everything except the resolution memo (QD:1400-1407).
     pub fn reset_cache(&mut self) {
+        self.cache_generation = self.cache_generation.wrapping_add(1);
         self.cache.clear();
         self.series_cache.clear();
         self.personal_scored_keys.clear();
@@ -1122,11 +1463,21 @@ impl QuanpinDictionary {
         self.clear_row_caches();
     }
 
+    fn clear_beam_prefixes(&mut self) {
+        self.beam_prefixes.clear();
+        if let Some(fast) = self.fast_beam_prefixes.as_mut() {
+            fast.clear();
+        }
+    }
+
     fn clear_row_caches(&mut self) {
         // 整句是从这些行解出来的。
         self.sentence_decode_cache.clear();
-        self.beam_prefixes.clear();
+        self.clear_beam_prefixes();
         self.lattice_span_cache.clear();
+        if let Some(fast_spans) = self.fast_span_cache.as_mut() {
+            fast_spans.clear();
+        }
         self.segment_row_cache.clear();
         self.longer_row_cache.clear();
         self.fuzzy_row_cache.clear();
@@ -1472,6 +1823,9 @@ impl QuanpinDictionary {
                 }
             }
         };
+        if cancellation::cancelled() {
+            return projected;
+        }
         // 单音节主路径也可能沿完整备选切分组句，需要跟随个人模型失效。
         let personal_scored = segments.len() >= 2
             || resolution.corrected.len() >= 2
@@ -2166,9 +2520,6 @@ impl QuanpinDictionary {
                 rows.sort_by_key(|item| std::cmp::Reverse(item.weight));
             }
             if count == segments.len() {
-                // 同长度表里常常只剩冷僻同音词：ping'guo 只有 苹果 1143881、评过 1180、平果 169、平锅 1，而 苹果电脑 21495、苹果公司 19725 在 tbl_4_p，同长度查询看不到，第二位就落到冷僻同音词上。所以更长的补全词按权重并入这一组，权重出自同一语料，跨表可比。`pinyin` 仍是键入的切分（上屏只消耗已键入的音节），`canonical_pinyin` 保留完整读音供持久化。
-                // 但首位只留给读音和键入完全一致的同长度行里最重的那一行：补全词上屏会多出用户没打的字，权重再高也不能抢首选（#7345：dacuozi 的首选曾是 打错字了，doumeiren 的首选曾是 都没人管理）。补全词只和其余同长度行竞争第二位起的位置，苹果电脑 仍排在 平锅 前面。同长度查询没有精确键时会退到前缀区间（zhi'liang'jian 只查到 zhi'liang'jiang 的 质量奖），那一行的读音并不是键入的读音，不钉首位，和补全词一起按权重排；同长度查询一行都没有时同样按权重排，整句块随后由 `whole_sentence_insert_position` 插到首位。
-                // 精确同音词自己够填首页时，补全词不再按权重挤进来，改成接在整组末尾：首页的座位仍归同音词（qi'shi 的首屏曾是 其实 骑士 其实是 企事业单位），但往后翻还翻得到它们（zhongguo、shide 的精确表本来就够一页，直接丢掉等于让「中国人民」「是的话」从候选里消失，词库以后给 ping'guo 多加几个冷僻同音词，「苹果电脑」也会整个不见）。整组本身至少就有 `first_page_rows` 行，所以接在末尾的补全词一定落在首页之后。一页几行取宿主的每页候选数（`first_page_rows`）；首页上还有整句块、AI 位、云候选位和后插入的用户词，这个门槛看不见它们，但补全词只是被推后，不再消失。
                 let exact_rows = rows
                     .iter()
                     .filter(|item| item.canonical_pinyin == partial_segmentation)
@@ -3103,7 +3454,7 @@ fn warm_lattice_span_cache(
     let mut hits: Vec<u64> = Vec::new();
     let mut uncached_complete: Vec<(usize, usize, u64, String, String)> = Vec::new();
     let mut uncached_other: Vec<(usize, usize, u64)> = Vec::new();
-    let intact = intact_pinyin_set();
+    let mut intact = None;
     for start in 0..syllables.len() {
         if cancellation::cancelled() {
             break;
@@ -3120,6 +3471,7 @@ fn warm_lattice_span_cache(
                 }
             }
             if span_limit > 0 && has_only_complete_pinyin_segments(span) {
+                let intact = *intact.get_or_insert_with(intact_pinyin_set);
                 let mut normalized_ok = true;
                 let mut norm_len = span.len().saturating_sub(1);
                 for syllable in span {
@@ -3163,7 +3515,8 @@ fn warm_lattice_span_cache(
         }
     }
     if !uncached_complete.is_empty() {
-        let has_shared_table = uncached_complete.len() >= 2
+        let has_shared_table = !database.has_mmap()
+            && uncached_complete.len() >= 2
             && uncached_complete
                 .iter()
                 .enumerate()
@@ -3312,15 +3665,8 @@ fn lattice_span_cache_hash(span_limit: usize, span: &[String]) -> u64 {
     hasher.finish()
 }
 
-fn lattice_span_cache_key_matches(
-    cached: &CachedLatticeSpan,
-    span_limit: usize,
-    span: &[String],
-) -> bool {
-    if cached.span_limit != span_limit {
-        return false;
-    }
-    let mut remaining = cached.span.as_str();
+fn span_key_matches(cached_span: &str, span: &[String]) -> bool {
+    let mut remaining = cached_span;
     for syllable in span {
         let Some(rest) = remaining.strip_prefix('\'') else {
             return false;
@@ -3331,6 +3677,116 @@ fn lattice_span_cache_key_matches(
         remaining = rest;
     }
     remaining.is_empty()
+}
+
+fn lattice_span_cache_key_matches(
+    cached: &CachedLatticeSpan,
+    span_limit: usize,
+    span: &[String],
+) -> bool {
+    cached.span_limit == span_limit && span_key_matches(&cached.span, span)
+}
+
+/// 预热九键预计算跨度缓存，并把每个跨度的哈希按 `(start, end)` 遍历序写入 `hashes` 供建图零重算读取。
+fn warm_fast_span_cache(
+    database: &PinyinDatabase,
+    cache: &mut FifoCache<u64, CachedFastSpan>,
+    syllables: &[String],
+    span_limit: usize,
+    max_len: usize,
+    options: &crate::lattice::decode::LatticeOptions<'_>,
+    hashes: &mut Vec<u64>,
+) {
+    let max_spans = lattice_span_count(syllables.len(), max_len);
+    let may_evict = cache.len().saturating_add(max_spans) > cache.capacity();
+    hashes.clear();
+    hashes.reserve(max_spans);
+    let mut hits: Vec<u64> = Vec::new();
+    let mut misses: Vec<(usize, usize, u64)> = Vec::new();
+    for start in 0..syllables.len() {
+        if cancellation::cancelled() {
+            break;
+        }
+        for end in start + 1..=syllables.len().min(start + max_len) {
+            let span = &syllables[start..end];
+            let hash = lattice_span_cache_hash(span_limit, span);
+            hashes.push(hash);
+            if let Some(cached) = cache.get_ref(&hash) {
+                if cached.span_limit == span_limit && span_key_matches(&cached.span, span) {
+                    if may_evict {
+                        hits.push(hash);
+                    }
+                    continue;
+                }
+            }
+            misses.push((start, end, hash));
+        }
+    }
+    if misses.is_empty() {
+        return;
+    }
+    if cache.len().saturating_add(misses.len()) > cache.capacity() {
+        for hash in hits {
+            if let Some(cached) = cache.remove(&hash) {
+                cache.insert(hash, cached);
+            }
+        }
+    }
+    let mut intact = None;
+    let mut norm_key = String::new();
+    for (start, end, hash) in misses {
+        if cancellation::cancelled() {
+            break;
+        }
+        let span = &syllables[start..end];
+        let rows = if span_limit > 0 && has_only_complete_pinyin_segments(span) {
+            let intact = *intact.get_or_insert_with(intact_pinyin_set);
+            let mut ok = true;
+            for syllable in span {
+                let norm = canonical_lattice_syllable(syllable);
+                if !intact.contains(norm) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let first = canonical_lattice_syllable(&span[0])
+                    .as_bytes()
+                    .first()
+                    .copied();
+                if let Some(table) = first.and_then(|byte| quanpin_table(span.len(), byte)) {
+                    norm_key.clear();
+                    for (idx, syllable) in span.iter().enumerate() {
+                        if idx > 0 {
+                            norm_key.push('\'');
+                        }
+                        norm_key.push_str(canonical_lattice_syllable(syllable));
+                    }
+                    database.query_exact_table_rows(&table, &norm_key, span_limit)
+                } else {
+                    database.query_lattice_span(span, span_limit)
+                }
+            } else {
+                database.query_lattice_span(span, span_limit)
+            }
+        } else {
+            database.query_lattice_span_with_incomplete_segments(span, span_limit)
+        };
+        let edges = FastSpanEdge::from_rows(rows, span, options);
+        let mut key = String::with_capacity(span.iter().map(|s| s.len() + 1).sum());
+        for syllable in span {
+            key.push('\'');
+            key.push_str(syllable);
+        }
+        cache.insert(
+            hash,
+            CachedFastSpan {
+                span_limit,
+                span: key,
+                edges,
+            },
+        );
+    }
 }
 
 // 只有参数字节恰好等于音节拼接结果才借用，保留空段、别名及嵌入撇号的旧键。

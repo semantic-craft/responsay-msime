@@ -34,14 +34,14 @@ pub struct NgramTable {
     count: usize,
     /// `index[b]` 是第一个高位桶号不小于 `b` 的键的下标，`index[b + 1]` 是这个桶的结尾；末项等于 `count`。键有序，所以整张表上的 `lower_bound` 一定落在键所在桶的这段区间里，查到的结果和全表二分完全一样。
     index: Vec<u32>,
+    /// 表中最大的正分数，供九键词网格上界剪枝跳过必被淘汰的二元查表。
+    max_positive_score: f32,
 }
 
 /// 同一二元评分行的前词及分隔符散列，只在模块内部继续混入后词。
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct BigramPrefix(u64);
 
-#[cfg(test)]
 impl BigramPrefix {
     pub(super) fn key(self, next: &str) -> Option<u64> {
         (!next.is_empty()).then(|| fnv1a_mix(self.0, next))
@@ -79,16 +79,22 @@ impl NgramTable {
             bytes,
             count,
             index: Vec::new(),
+            max_positive_score: 0.0,
         };
         // Binary search returns wrong answers rather than misses on an unsorted file, so a file built by a different tool is refused here (NG:131-134). 桶索引在同一遍里建好，不再多扫一遍映射。
         let mut index = Vec::with_capacity((1 << INDEX_BITS) + 1);
         let mut previous = 0;
+        let mut max_positive = 0.0f32;
         for position in 0..count {
             let key = table.key_at(position);
             if position > 0 && previous > key {
                 return None;
             }
             previous = key;
+            let value = table.value_at(position);
+            if value > max_positive {
+                max_positive = value;
+            }
             let bucket = (key >> INDEX_SHIFT) as usize;
             while index.len() <= bucket {
                 index.push(position as u32);
@@ -96,6 +102,7 @@ impl NgramTable {
         }
         index.resize((1 << INDEX_BITS) + 1, count as u32);
         table.index = index;
+        table.max_positive_score = max_positive;
         Some(table)
     }
 
@@ -149,9 +156,14 @@ impl NgramTable {
     }
 
     /// 前词在一整行出边中不变，提前混入原来的零字节分隔符。
-    #[cfg(test)]
     pub(super) fn bigram_prefix(&self, previous: &str) -> Option<BigramPrefix> {
         (self.count != 0).then(|| BigramPrefix(fnv1a_separate(fnv1a_mix(FNV_OFFSET, previous))))
+    }
+
+    /// 表中最大的正分数；全为非正或空表时为 `0.0`。
+    #[inline]
+    pub(super) fn max_positive_score(&self) -> f32 {
+        self.max_positive_score
     }
 
     /// 按 `bigram_key` 给出的键查表，与 `bigram` 的结果相同。

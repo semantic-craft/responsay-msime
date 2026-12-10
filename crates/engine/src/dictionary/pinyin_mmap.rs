@@ -8,6 +8,8 @@ use crate::{
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::{Ordering, Reverse},
+    collections::BinaryHeap,
     fs::File,
     ops::Range,
     path::Path,
@@ -449,32 +451,134 @@ impl MmapPinyinStore {
             crate::lattice::offensive::OffensiveWords::from_entries(entries).unwrap_or_default();
         Ok(())
     }
-    pub(super) fn range(&self, table: &str, lo: &str, hi: &str) -> Vec<DictRow> {
-        let Some(t) = table.strip_prefix("tbl_") else {
-            return Vec::new();
-        };
-        let Some((n, c)) = t.split_once('_') else {
-            return Vec::new();
-        };
+    fn bucket_keys(&self, table: &str) -> Option<(usize, usize)> {
+        let t = table.strip_prefix("tbl_")?;
+        let (n, c) = t.split_once('_')?;
         let n = if n == "others" {
             8
         } else {
             n.parse::<usize>().unwrap_or(0)
         };
-        let Some(c) = c.bytes().next().filter(u8::is_ascii_lowercase) else {
-            return Vec::new();
-        };
+        let c = c.bytes().next().filter(u8::is_ascii_lowercase)?;
         if !(1..=8).contains(&n) {
-            return Vec::new();
+            return None;
         }
         let b = (n - 1) * 26 + usize::from(c - b'a');
         let m = &self.image;
         let (a, z) = (m.w(1, b * 8), m.w(1, b * 8 + 4));
-        let Some(len) = z.checked_sub(a) else {
+        z.checked_sub(a)?;
+        Some((a, z))
+    }
+    /// 精确键查询：单键内倒排已按权重降序排列，直接按上限截断并省去全量拷贝与排序。
+    pub(super) fn exact(&self, table: &str, key: &str, limit: usize) -> Vec<DictRow> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some((a, z)) = self.bucket_keys(table) else {
             return Vec::new();
         };
-        let start = a + self.lower(len, |i| self.key(a + i).is_none_or(|key| key < lo));
-        let mut rows = Vec::new();
+        let k = a + self.lower(z - a, |i| self.key(a + i).is_none_or(|found| found < key));
+        if k >= z || self.key(k) != Some(key) {
+            return Vec::new();
+        }
+        let m = &self.image;
+        let Some(posts) = self.references(3, k, 12, m.s(4).len() / 8) else {
+            return Vec::new();
+        };
+        let take = posts.len().min(limit);
+        let mut rows = Vec::with_capacity(take);
+        for p in posts.start..posts.start + take {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
+            let Some(value) = self.value(p) else {
+                continue;
+            };
+            rows.push(DictRow {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                weight: m.w(4, p * 8 + 4) as i64,
+            });
+        }
+        rows
+    }
+    pub(super) fn range(&self, table: &str, lo: &str, hi: &str) -> Vec<DictRow> {
+        self.range_limited(table, lo, hi, usize::MAX)
+    }
+    /// 有界范围查询：利用键级最大权重与键内权重降序剪枝，仅对最终保留的 top-`limit` 条分配字符串，平权时保持与全量稳定排序一致的 `(k, p)` 顺序。
+    pub(super) fn range_limited(
+        &self,
+        table: &str,
+        lo: &str,
+        hi: &str,
+        limit: usize,
+    ) -> Vec<DictRow> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some((a, z)) = self.bucket_keys(table) else {
+            return Vec::new();
+        };
+        let m = &self.image;
+        let posts_total = m.s(4).len() / 8;
+        let start = a + self.lower(z - a, |i| self.key(a + i).is_none_or(|key| key < lo));
+        if limit == usize::MAX {
+            let mut rows = Vec::new();
+            for k in start..z {
+                if crate::session::cancellation::cancelled() {
+                    break;
+                }
+                let Some(key) = self.key(k) else {
+                    continue;
+                };
+                if key >= hi {
+                    break;
+                }
+                if key < lo {
+                    continue;
+                }
+                let Some(posts) = self.references(3, k, 12, posts_total) else {
+                    continue;
+                };
+                for p in posts {
+                    if crate::session::cancellation::cancelled() {
+                        break;
+                    }
+                    let Some(value) = self.value(p) else {
+                        continue;
+                    };
+                    rows.push(DictRow {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        weight: m.w(4, p * 8 + 4) as i64,
+                    });
+                }
+            }
+            rows.sort_by_key(|r| Reverse(r.weight));
+            return rows;
+        }
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct TopRange {
+            weight: usize,
+            k: usize,
+            p: usize,
+        }
+        impl Ord for TopRange {
+            fn cmp(&self, other: &Self) -> Ordering {
+                // 最大堆顶放当前最弱项（权重小者更弱，同权时后出现者更弱）。
+                other
+                    .weight
+                    .cmp(&self.weight)
+                    .then_with(|| self.k.cmp(&other.k))
+                    .then_with(|| self.p.cmp(&other.p))
+            }
+        }
+        impl PartialOrd for TopRange {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut heap: BinaryHeap<TopRange> = BinaryHeap::with_capacity(limit.min(256));
         for k in start..z {
             if crate::session::cancellation::cancelled() {
                 break;
@@ -488,19 +592,129 @@ impl MmapPinyinStore {
             if key < lo {
                 continue;
             }
-            let Some(posts) = self.references(3, k, 12, m.s(4).len() / 8) else {
+            if heap.len() == limit && m.w(3, k * 12 + 8) <= heap.peek().unwrap().weight {
+                continue;
+            }
+            let Some(posts) = self.references(3, k, 12, posts_total) else {
                 continue;
             };
             for p in posts {
                 if crate::session::cancellation::cancelled() {
                     break;
                 }
-                if let Some(row) = self.row(k, p) {
-                    rows.push(row);
+                let weight = m.w(4, p * 8 + 4);
+                if heap.len() == limit {
+                    if weight <= heap.peek().unwrap().weight {
+                        break;
+                    }
+                    heap.pop();
                 }
+                heap.push(TopRange { weight, k, p });
             }
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.weight));
+        let winners = heap.into_sorted_vec();
+        let mut rows = Vec::with_capacity(winners.len());
+        for item in winners {
+            if let (Some(key), Some(value)) = (self.key(item.k), self.value(item.p)) {
+                rows.push(DictRow {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    weight: item.weight as i64,
+                });
+            }
+        }
+        rows
+    }
+    /// 多简拼码有界汇总：先按倒排权重筛选 top-`limit`，仅对胜出条做 `key_index` 二分查找与字符串分配。
+    pub(super) fn jianpin_top(&self, table: &str, codes: &[&str], limit: usize) -> Vec<DictRow> {
+        if limit == 0 || codes.is_empty() {
+            return Vec::new();
+        }
+        let n = table
+            .strip_prefix("tbl_")
+            .and_then(|s| s.split_once('_'))
+            .map(|(n, _)| {
+                if n == "others" {
+                    8
+                } else {
+                    n.parse::<usize>().unwrap_or(0)
+                }
+            })
+            .unwrap_or(0);
+        if !(1..=8).contains(&n) {
+            return Vec::new();
+        }
+        let m = &self.image;
+        let key = |i| m.s(8).get(m.w(9, i * 8)..m.w(9, (i + 1) * 8));
+        let count = m.s(9).len() / 8 - 1;
+        let posts_total = m.s(4).len() / 8;
+        let refs_total = m.s(10).len() / 4;
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct TopJianpin {
+            weight: usize,
+            order: usize,
+            p: usize,
+        }
+        impl Ord for TopJianpin {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .weight
+                    .cmp(&self.weight)
+                    .then_with(|| self.order.cmp(&other.order))
+            }
+        }
+        impl PartialOrd for TopJianpin {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut heap: BinaryHeap<TopJianpin> = BinaryHeap::with_capacity(limit.min(512));
+        let mut order = 0usize;
+        for &code in codes {
+            if crate::session::cancellation::cancelled() {
+                break;
+            }
+            let target = || std::iter::once((n - 1) as u8).chain(code.bytes());
+            let i = self.lower(count, |i| {
+                key(i).is_none_or(|found| found.iter().copied().lt(target()))
+            });
+            if i == count || key(i).is_none_or(|found| !found.iter().copied().eq(target())) {
+                continue;
+            }
+            let Some(refs) = self.references(9, i, 8, refs_total) else {
+                continue;
+            };
+            for r in refs {
+                if crate::session::cancellation::cancelled() {
+                    break;
+                }
+                let p = m.w(10, r * 4);
+                if p >= posts_total {
+                    continue;
+                }
+                let weight = m.w(4, p * 8 + 4);
+                let current_order = order;
+                order += 1;
+                if heap.len() == limit {
+                    if weight <= heap.peek().unwrap().weight {
+                        continue;
+                    }
+                    heap.pop();
+                }
+                heap.push(TopJianpin {
+                    weight,
+                    order: current_order,
+                    p,
+                });
+            }
+        }
+        let winners = heap.into_sorted_vec();
+        let mut rows = Vec::with_capacity(winners.len());
+        for item in winners {
+            if let Some(row) = self.key_index(item.p).and_then(|k| self.row(k, item.p)) {
+                rows.push(row);
+            }
+        }
         rows
     }
     pub(crate) fn jianpin(&self, table: &str, code: &str) -> Vec<DictRow> {

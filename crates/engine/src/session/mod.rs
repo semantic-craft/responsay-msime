@@ -127,6 +127,24 @@ impl LazyNineKey {
     fn active(&self) -> bool {
         self.value.as_ref().is_some_and(NineKeySession::active)
     }
+    fn is_dirty(&self) -> bool {
+        self.value.as_ref().is_some_and(NineKeySession::is_dirty)
+    }
+    fn clear_dirty(&mut self) {
+        if let Some(value) = self.value.as_mut() {
+            value.clear_dirty();
+        }
+    }
+    fn can_defer_digit(&self, digit: u8) -> bool {
+        self.value
+            .as_ref()
+            .is_none_or(|value| value.can_defer_digit(digit))
+    }
+    fn flush_deferred_refresh(&mut self) -> bool {
+        self.value
+            .as_mut()
+            .is_some_and(NineKeySession::flush_deferred_refresh)
+    }
     fn configure(&mut self, update: impl FnOnce(&mut NineKeySession) + Send + 'static) {
         if let Some(value) = self.value.as_mut() {
             update(value);
@@ -338,10 +356,16 @@ impl Session {
             return;
         }
         self.candidates_dirty = false;
+        if self.nine_key.flush_deferred_refresh() {
+            return;
+        }
         self.input.flush_deferred_candidates();
     }
 
     pub fn deferred_display_snapshot(&self) -> SessionSnapshot {
+        if self.nine_key.active() {
+            return self.nine_key.deferred_snapshot();
+        }
         let editing_text = self.input.editing_text();
         let caret_position = self.input.caret_position();
         let preedit = crate::pinyin::segment::cut_pinyin_by_mode(
@@ -415,12 +439,29 @@ impl Session {
             && self.input.can_defer_quanpin_letter(value, shift_only)
     }
 
+    fn can_defer_nine_key_character(&self, value: u8) -> bool {
+        matches!(self.key_grid, Some(KeyGrid::NineKey))
+            && (b'2'..=b'9').contains(&value)
+            && self.input.scheme() == SchemeType::Quanpin
+            && self.input.local_mode == LocalInputMode::None
+            && self.input.preedit().is_empty()
+            && !self.requires_candidate_selection()
+            && self.nine_key.can_defer_digit(value)
+    }
+
     /// One ASCII character; `shift_only` is a bare Shift+letter (local mode entry). 全拼下九键开启且没有别的组字时，数字 2-9 交给九宫格会话；九键双拼交的是方案用到的数字（可以有 1 和 0）；注音九键的数字由注音编辑器自己处理。待用的触点（[`Self::set_key_touch`]）只交给 26 键组字，九宫格的数字用不到它，一律在这一键后作废。
     pub fn character(&mut self, value: u8, shift_only: bool) -> KeyResult {
         let _cancel = cancellation::Scope::enter(self.cancel_token());
         let touch = self.input.pending_touch.take();
-        if self.candidates_dirty && self.can_defer_quanpin_character(value, shift_only) {
-            self.candidates_dirty = false;
+        if self.candidates_dirty {
+            if self.nine_key.is_dirty() && self.can_defer_nine_key_character(value) {
+                self.candidates_dirty = false;
+                self.nine_key.clear_dirty();
+            } else if !self.nine_key.is_dirty()
+                && self.can_defer_quanpin_character(value, shift_only)
+            {
+                self.candidates_dirty = false;
+            }
         }
         self.candidates_may_change();
         self.prediction.clear();
@@ -468,6 +509,15 @@ impl Session {
     ) -> KeyResult {
         if !defer_candidates {
             return self.character(value, shift_only);
+        }
+        if self.can_defer_nine_key_character(value) {
+            self.revision = self.revision.wrapping_add(1);
+            self.input.committed_spans.clear();
+            self.prediction.clear();
+            self.input.pending_touch = None;
+            self.nine_key.character_deferred(value);
+            self.candidates_dirty = true;
+            return KeyResult::handled();
         }
         if self.can_defer_quanpin_character(value, shift_only) {
             self.revision = self.revision.wrapping_add(1);
@@ -644,6 +694,11 @@ impl Session {
     /// 一条编辑命令。`CommitRaw` 原样上屏，专用英文里打的词学进英文词库（`SessionOptions::learn_english_on_enter`），`learn_typed_spellings_on_enter` 打开时还学临时模式与拼不成音节的拼音；`CommitRawWithoutLearning` 原样上屏、不学英文词。规则见 `session/raw_commit.rs`。
     pub fn command(&mut self, command: Command) -> KeyResult {
         let _cancel = cancellation::Scope::enter(self.cancel_token());
+        if command == Command::Cancel && self.candidates_dirty && self.nine_key.is_dirty() {
+            // 取消九键组字时不必先补算马上要丢弃的候选。
+            self.candidates_dirty = false;
+            self.nine_key.clear_dirty();
+        }
         self.flush_deferred_candidates();
         self.input.committed_spans.clear();
         if self.requires_candidate_selection()
@@ -1003,6 +1058,9 @@ impl Session {
         self.candidates_may_change();
         self.prediction.clear();
         self.input.reset_cache();
+        if let Some(v) = self.nine_key.value.as_mut() {
+            v.reset_cache();
+        }
         crate::japanese::decoder::JapaneseDictionary::release_shared();
         crate::release_idle_personal_models();
     }

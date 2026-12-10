@@ -2,6 +2,7 @@
 
 mod cxx_sort;
 pub mod decode;
+pub(crate) mod fast_decode;
 pub mod merge;
 pub mod mixed_english;
 pub(crate) mod mlp_head;

@@ -120,18 +120,18 @@ pub fn opens_sentence(context: &str) -> bool {
         .is_none_or(|last| matches!(last, '\n' | '。' | '！' | '？' | '!' | '?' | '…'))
 }
 
-fn is_sentence_only_final_particle(word: &str) -> bool {
+pub(super) fn is_sentence_only_final_particle(word: &str) -> bool {
     let mut chars = word.chars();
     matches!((chars.next(), chars.next()), (Some(c), None) if SENTENCE_ONLY_FINAL_PARTICLES.contains(&c))
 }
 
-fn is_sentence_final_particle(word: &str) -> bool {
+pub(super) fn is_sentence_final_particle(word: &str) -> bool {
     let mut chars = word.chars();
     matches!((chars.next(), chars.next()), (Some(c), None) if SENTENCE_FINAL_PARTICLES.contains(&c))
 }
 
 /// 计词组奖励时这个词算几个音节：叠字叹词只算一个。
-fn bonus_syllables(word: &str, syllables: usize) -> usize {
+pub(super) fn bonus_syllables(word: &str, syllables: usize) -> usize {
     let mut chars = word.chars();
     let Some(first) = chars.next() else {
         return syllables;
@@ -375,6 +375,79 @@ pub(super) fn function_word_bonus(word: &str, span: &[String]) -> f64 {
     if single {
         FUNCTION_WORD_BONUS
     } else {
+        0.0
+    }
+}
+
+/// 预判前词所属的口语搭配类别，避免在内层边遍历中对同一前词反复扫描词表。
+#[derive(Clone, Copy)]
+pub(super) struct ColloquialPrev(u8);
+
+impl ColloquialPrev {
+    const DAY_PERIOD: u8 = 1 << 0;
+    const CLOCK_HOUR: u8 = 1 << 1;
+    const GE_DETERMINER: u8 = 1 << 2;
+    const REQUEST_HELPER: u8 = 1 << 3;
+
+    #[inline]
+    pub(super) fn of(previous: &str, allow_request_action_prior: bool) -> Self {
+        let mut bits = 0u8;
+        if is_day_period(previous) {
+            bits |= Self::DAY_PERIOD;
+        }
+        if is_spoken_clock_hour(previous) {
+            bits |= Self::CLOCK_HOUR;
+        }
+        if is_ge_determiner_or_verb(previous) {
+            bits |= Self::GE_DETERMINER;
+        }
+        if allow_request_action_prior && is_request_helper(previous) {
+            bits |= Self::REQUEST_HELPER;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub(super) fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 当前前词可能获得的最大口语搭配加分上界，供上界剪枝保守跳过不可能入束的边。
+    #[inline]
+    pub(super) fn max_bonus(self) -> f64 {
+        if self.0 == 0 {
+            return 0.0;
+        }
+        let mut max = 0.0f64;
+        if self.0 & Self::DAY_PERIOD != 0 {
+            max = max.max(2.8);
+        }
+        if self.0 & Self::CLOCK_HOUR != 0 {
+            max = max.max(1.5);
+        }
+        if self.0 & Self::GE_DETERMINER != 0 {
+            max = max.max(2.5);
+        }
+        if self.0 & Self::REQUEST_HELPER != 0 {
+            max = max.max(7.5);
+        }
+        max
+    }
+
+    #[inline]
+    pub(super) fn bonus(self, next: &str) -> f64 {
+        if self.0 & Self::DAY_PERIOD != 0 && is_spoken_clock_hour(next) {
+            return 2.8;
+        }
+        if self.0 & Self::CLOCK_HOUR != 0 && is_scheduled_action(next) {
+            return 1.5;
+        }
+        if self.0 & Self::GE_DETERMINER != 0 && is_concrete_multi_char_noun(next) {
+            return 2.5;
+        }
+        if self.0 & Self::REQUEST_HELPER != 0 && is_spoken_request_action(next) {
+            return 7.5;
+        }
         0.0
     }
 }
@@ -1404,14 +1477,14 @@ fn column_capacities(graph: &Graph, extra: Option<&Graph>, beam: usize) -> Vec<u
 }
 
 /// Null when the options carry no personal data worth consulting, so the decode keeps its exact prior arithmetic (WL:71-76).
-fn active_personal<'a>(options: &LatticeOptions<'a>) -> Option<&'a PersonalNgram> {
+pub(super) fn active_personal<'a>(options: &LatticeOptions<'a>) -> Option<&'a PersonalNgram> {
     options
         .personal
         .filter(|personal| !personal.is_empty() && options.personal_weight != 0.0)
 }
 
 /// WL:80-89. `static_bonus` is the unweighted static bigram increment of the same transition, 0 without a table.
-fn personal_transition(
+pub(super) fn personal_transition(
     personal: &PersonalNgram,
     context: &super::personal::PersonalContext,
     word: &str,
@@ -1428,7 +1501,7 @@ fn personal_transition(
 }
 
 // 小列只在线性借用槽中定位，超过上限后沿用原哈希索引。
-const SMALL_BIGRAM_ROWS: usize = 8;
+pub(super) const SMALL_BIGRAM_ROWS: usize = 8;
 
 /// WL:385-485. `extra` holds more edges per column searched as if they were part of `graph`, so the typo decode adds edges without copying the literal graph.
 pub(super) fn decode_graph(
@@ -1768,10 +1841,9 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
             let collocation = prepared_tail
                 .as_ref()
                 .map(|(scorer, tail)| (*scorer, tail.as_str()));
+            let prev_colloquial = ColloquialPrev::of(previous, options.allow_request_action_prior);
+            let prev_is_le = previous == "了";
             for (at, edge) in outgoing.clone().enumerate() {
-                if crate::session::cancellation::cancelled() {
-                    break;
-                }
                 let mut score = hyp.score + edge.log_prob;
                 if let Some((scorer, tail)) = collocation {
                     // 句尾词把 is_rear 置真：`.gram` 的「词+$」rear 项据此参与打分。
@@ -1789,7 +1861,7 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
                 let static_bonus = bonuses.map_or(0.0, |bonuses| f64::from(bonuses[at]));
                 let mut effective_static = static_bonus.max(0.0);
                 // 句中结句助词「了」会截断前后分句（「变冷了 | 注意保暖」），没有三元共现确认时不继承书面固定搭配「改了主意」的二元加分。
-                if effective_static > 0.0 && previous == "了" {
+                if effective_static > 0.0 && prev_is_le {
                     if let (Some(earlier), Some(trigram)) =
                         (earlier_word, options.trigram.as_deref())
                     {
@@ -1802,12 +1874,9 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
                     // Only a pair the table favours moves the path. A pair it calls less likely than chance counts the same as one it never kept: the table drops rare pairs, so an absent pair is usually rarer still, and penalising the observed one made a common word lose to a rarer one with no pair at all. 句首→一大 is -1.0 and 句首→益达 is absent, which put 益达拖 ahead of 一大拖 for yidatuo (#7583).
                     score += options.bigram_weight * effective_static;
                 }
-                score += colloquial_transition_bonus(
-                    previous,
-                    &edge.word,
-                    effective_static,
-                    options.allow_request_action_prior,
-                );
+                if effective_static <= 0.0 && !prev_colloquial.is_none() {
+                    score += prev_colloquial.bonus(&edge.word);
+                }
                 if let (Some(personal), Some(context)) = (personal, context.as_ref()) {
                     if context.confidence > 0.0 {
                         score += personal_transition(
@@ -1937,9 +2006,9 @@ fn decode_graph_with_terminal<const WIDE_TERMINAL: bool>(
     paths
 }
 
-const SMALL_SENTENCE_PATHS: usize = 64;
+pub(super) const SMALL_SENTENCE_PATHS: usize = 64;
 
-fn retain_unique_sentences(paths: &mut Vec<SentencePath>, take: usize) {
+pub(super) fn retain_unique_sentences(paths: &mut Vec<SentencePath>, take: usize) {
     if paths.len() <= SMALL_SENTENCE_PATHS {
         let mut write = 0;
         for read in 0..paths.len() {
@@ -1985,7 +2054,7 @@ fn contains_sentence(paths: &[SentencePath], sentence: &str) -> bool {
 }
 
 /// WL:168-186. The beam carries one word of history, so a third word of context cannot be searched without widening every hypothesis into (position, last two words); the survivors are rescored instead. Each entry holds what the third word adds over the second, so summing it onto a path that already carries its bigram score is the whole model, not a second opinion.
-fn rescore_with_trigram(paths: &mut [SentencePath], options: &LatticeOptions<'_>) {
+pub(super) fn rescore_with_trigram(paths: &mut [SentencePath], options: &LatticeOptions<'_>) {
     let Some(trigram) = options.trigram.as_deref() else {
         return;
     };

@@ -2,12 +2,24 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::params;
 
 use super::journal::{open_journal, UNSTORABLE_ENTRY};
 use crate::error::{EngineError, Result};
 use crate::types::{CandidateSource, WordItem};
+
+/// 进程内固定位置与手动置顶表的写代数，供九键快路径缓存 O(1) 感知变更。
+static POSITION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    POSITION_GENERATION.load(Ordering::Relaxed)
+}
+
+fn bump_generation() {
+    POSITION_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Looks a fixed row up by `(entry_key, value)` when it is not in the list; the session passes its engine's `find_candidate`.
 pub type FindCandidate<'a> = dyn FnMut(&str, &str) -> Option<WordItem> + 'a;
@@ -34,6 +46,7 @@ pub fn set_fixed_position(
     super::position_state::set(&journal, context, entry_key, value, position)?;
     // 任一步失败都由连接守卫回滚，完整候选和显示投影不会只改一半。
     journal.execute_batch("COMMIT")?;
+    bump_generation();
     Ok(())
 }
 
@@ -47,6 +60,7 @@ pub fn clear_fixed_position(
     journal.execute_batch("BEGIN IMMEDIATE")?;
     super::position_state::clear(&journal, context, entry_key, value)?;
     journal.execute_batch("COMMIT")?;
+    bump_generation();
     Ok(())
 }
 
@@ -196,6 +210,7 @@ pub fn record_pinned_candidate(user_db: &Path, context: &str, value: &str) -> Re
     journal.execute_batch("BEGIN IMMEDIATE")?;
     super::pin_state::set(&journal, context, value)?;
     journal.execute_batch("COMMIT")?;
+    bump_generation();
     Ok(())
 }
 
@@ -205,6 +220,7 @@ pub fn clear_pinned_candidate(user_db: &Path, context: &str, value: &str) -> Res
     journal.execute_batch("BEGIN IMMEDIATE")?;
     super::pin_state::clear(&journal, context, value)?;
     journal.execute_batch("COMMIT")?;
+    bump_generation();
     Ok(())
 }
 
