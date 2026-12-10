@@ -450,7 +450,7 @@ mod tests {
             false,
             "",
             false,
-            &[row.clone()],
+            std::slice::from_ref(&row),
             &["ni".to_owned()],
             "ni'hao",
             &[0],
@@ -495,7 +495,7 @@ mod tests {
                 false,
                 "",
                 false,
-                &[row.clone()],
+                std::slice::from_ref(&row),
                 &["ni".to_owned()],
                 "ni'hao",
                 &[0],
@@ -655,5 +655,77 @@ mod tests {
             session.display_snapshot().candidates[0].word.as_str(),
             "拟豪"
         );
+    }
+
+    #[test]
+    fn visit_nine_key_path_revisits_prefix_when_later_path_has_larger_full_len() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [
+            ("ni", "你", 10_000),
+            ("hao", "好", 9_000),
+            ("ma", "吗", 8_000),
+            ("ni'hao", "你好", 40_000),
+            ("ni'hao'ma", "你好吗", 60_000),
+        ];
+        let db_path = crate::dictionary::mmap_tests::rows_fixture(dir.path(), &rows);
+        let _ = std::fs::remove_file(&db_path);
+        let mut dict = crate::quanpin::dictionary::QuanpinDictionary::new_with_options(
+            &RuntimePaths {
+                resources: dir.path().to_path_buf(),
+                dictionaries: dir.path().to_path_buf(),
+                user_data: dir.path().join("user"),
+                cache: dir.path().join("cache"),
+            },
+            true,
+            crate::nine_key::SharedUserOverlay::default(),
+        );
+        dict.configure_nine_key_caches();
+
+        let mut queried_prefixes = std::collections::HashMap::new();
+        let mut seen_short = 0usize;
+        dict.visit_nine_key_path(
+            &[],
+            &["ni".to_owned(), "hao".to_owned()],
+            "ni'hao",
+            &mut queried_prefixes,
+            |row| {
+                if matches!(row, NineKeyPathRow::Dict(_, seg) if seg == "ni'hao") {
+                    seen_short += 1;
+                }
+            },
+        );
+        assert!(seen_short > 0);
+        assert_eq!(queried_prefixes.get("ni'hao").map(|&(_, len)| len), Some(2));
+
+        // 相同或更短 full_len 再次经过 `ni'hao` 时跳过重复访问。
+        let mut seen_same = 0usize;
+        dict.visit_nine_key_path(
+            &[],
+            &["ni".to_owned(), "hao".to_owned()],
+            "ni'hao",
+            &mut queried_prefixes,
+            |row| {
+                if matches!(row, NineKeyPathRow::Dict(_, seg) if seg == "ni'hao") {
+                    seen_same += 1;
+                }
+            },
+        );
+        assert_eq!(seen_same, 0);
+
+        // 更长路径（full_len = 3）经过 `ni'hao` 时必须重新透传，确保不漏掉更长补全候选。
+        let mut seen_longer = 0usize;
+        dict.visit_nine_key_path(
+            &[],
+            &["ni".to_owned(), "hao".to_owned(), "ma".to_owned()],
+            "ni'hao'ma",
+            &mut queried_prefixes,
+            |row| {
+                if matches!(row, NineKeyPathRow::Dict(_, seg) if seg == "ni'hao") {
+                    seen_longer += 1;
+                }
+            },
+        );
+        assert_eq!(seen_longer, seen_short);
+        assert_eq!(queried_prefixes.get("ni'hao").map(|&(_, len)| len), Some(3));
     }
 }

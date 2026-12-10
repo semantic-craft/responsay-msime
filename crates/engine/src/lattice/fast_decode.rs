@@ -126,6 +126,7 @@ struct FastBeamScoring {
     bigram: Option<usize>,
     personal: Option<usize>,
     personal_version: u64,
+    opens_sentence: bool,
     allow_request_action_prior: bool,
 }
 
@@ -153,6 +154,7 @@ impl FastBeamScoring {
                 .as_ref()
                 .map(|personal| std::ptr::from_ref(*personal) as usize),
             personal_version,
+            opens_sentence: options.opens_sentence,
             allow_request_action_prior: options.allow_request_action_prior,
         }
     }
@@ -980,6 +982,98 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fast_beam_prefix_cache_separates_opens_sentence_flag() {
+        let offensive = OffensiveWords::default();
+        let mut spans: HashMap<String, Vec<LatticeLexeme>> = HashMap::new();
+        // 「吧」是句尾语气词，句首会被扣 SENTENCE_OPENING_PARTICLE_PENALTY，句中则不扣。
+        spans.insert(
+            "ba".into(),
+            vec![lex("ba", "吧", 12_000), lex("ba", "爸", 9_000)],
+        );
+        spans.insert("tian".into(), vec![lex("tian", "天", 10_000)]);
+        spans.insert("le".into(), vec![lex("le", "了", 10_000)]);
+
+        let prefix: Vec<String> = ["ba", "tian"].into_iter().map(str::to_owned).collect();
+        let extended: Vec<String> = ["ba", "tian", "le"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let mut fast_bigram = FastBigramCache::default();
+        let mut fast_beam = FastBeamPrefixCache::default();
+
+        let make_options = |opens_sentence: bool| LatticeOptions {
+            beam: 8,
+            nbest: 6,
+            span_limit: 8,
+            max_phrase_syllables: 2,
+            offensive: offensive.clone(),
+            opens_sentence,
+            ..LatticeOptions::default()
+        };
+
+        let decode_with = |syllables: &[String],
+                           options: &LatticeOptions<'_>,
+                           fast_bigram: &mut FastBigramCache,
+                           fast_beam: &mut FastBeamPrefixCache| {
+            let len = syllables.len();
+            let mut span_edges: HashMap<(usize, usize), Vec<FastSpanEdge>> = HashMap::new();
+            for s in 0..len {
+                for e in s + 1..=len.min(s + options.max_phrase_syllables) {
+                    let k = syllables[s..e].join("'");
+                    let rows = spans.get(&k).cloned().unwrap_or_default();
+                    span_edges.insert(
+                        (s, e),
+                        FastSpanEdge::from_rows(rows, &syllables[s..e], options),
+                    );
+                }
+            }
+            let mut lookup = |s: usize, e: usize| -> &[FastSpanEdge] {
+                span_edges.get(&(s, e)).map_or(&[], Vec::as_slice)
+            };
+            decode_lattice_fast(syllables, &mut lookup, options, fast_bigram, fast_beam, 1)
+        };
+
+        // 先在句首模式下填充前缀束缓存（不清空 fast_beam）。
+        let opening_opts = make_options(true);
+        let opening_prefix = decode_with(&prefix, &opening_opts, &mut fast_bigram, &mut fast_beam);
+        assert_eq!(opening_prefix[0].sentence, "爸天");
+
+        // 切换为句中模式并复用同一 fast_beam：不得误用句首缓存的扣分列。
+        let mid_opts = make_options(false);
+        let mid_extended = decode_with(&extended, &mid_opts, &mut fast_bigram, &mut fast_beam);
+        assert_eq!(mid_extended[0].sentence, "吧天了");
+
+        // 与冷启动基线解码完全一致。
+        let spans_ref = &spans;
+        let extended_ref = &extended;
+        let keyed: Vec<(Vec<String>, Vec<LatticeLexeme>)> = (0..extended_ref.len())
+            .flat_map(|s| {
+                (s + 1..=extended_ref.len().min(s + mid_opts.max_phrase_syllables)).map(move |e| {
+                    let part = extended_ref[s..e].to_vec();
+                    let rows = spans_ref.get(&part.join("'")).cloned().unwrap_or_default();
+                    (part, rows)
+                })
+            })
+            .collect();
+        let mut borrowed_lookup = |span: &[String]| -> &[LatticeLexeme] {
+            keyed
+                .iter()
+                .find(|(part, _)| part.as_slice() == span)
+                .map_or(&[], |(_, rows)| rows.as_slice())
+        };
+        let expected =
+            decode_lattice_borrowed(&extended, &mut borrowed_lookup, &mid_opts, None, None)
+                .expect("基线解码应返回整句")
+                .paths;
+        assert_eq!(mid_extended.len(), expected.len());
+        for (actual, exp) in mid_extended.iter().zip(&expected) {
+            assert_eq!(actual.sentence, exp.sentence);
+            assert!((actual.log_prob - exp.log_prob).abs() < 1e-12);
         }
     }
 }

@@ -564,12 +564,14 @@ impl QuanpinDictionary {
     }
 
     /// 九键只读直通路径查询的回调条目：词典原始行只借用缓存，整句行移交所有权。
+    /// `queried_prefixes` 记录各前缀已发出的 `(行数, 最大路径音节数 full_len)`；只有当本次路径
+    /// 音节数不超过已访问的最大 `full_len` 时才可安全跳过，避免短路径先访问前缀后遮蔽长路径下的补全词。
     pub(crate) fn visit_nine_key_path(
         &mut self,
         locked: &[String],
         path: &[String],
         key: &str,
-        queried_prefixes: &mut HashMap<String, usize>,
+        queried_prefixes: &mut HashMap<String, (usize, usize)>,
         mut visit: impl FnMut(NineKeyPathRow<'_>),
     ) {
         if key.is_empty() || cancellation::cancelled() {
@@ -605,22 +607,27 @@ impl QuanpinDictionary {
         let normalized_owned = normalized.then(|| join_segments(&segments));
         let full_key = normalized_owned.as_deref().unwrap_or(key);
 
+        let full_len = segments.len();
         let mut partial_segmentation = full_key;
         let mut emitted_rows = 0usize;
         let mut skipped_prefix_rows = 0usize;
-        for count in (1..=segments.len()).rev() {
+        for count in (1..=full_len).rev() {
             if cancellation::cancelled() {
                 self.nine_key_segments = segments;
                 return;
             }
-            if count < segments.len() {
+            if count < full_len {
                 partial_segmentation = partial_segmentation
                     .rsplit_once('\'')
                     .map_or("", |(prefix, _)| prefix);
             }
-            if let Some(&prev_count) = queried_prefixes.get(partial_segmentation) {
-                skipped_prefix_rows = skipped_prefix_rows.saturating_add(prev_count);
-                continue;
+            if let Some(&(prev_count, prev_max_full_len)) =
+                queried_prefixes.get(partial_segmentation)
+            {
+                if prev_max_full_len >= full_len {
+                    skipped_prefix_rows = skipped_prefix_rows.saturating_add(prev_count);
+                    continue;
+                }
             }
             let partial = &segments[..count];
             let rows = self.cached_segment_rows(partial, partial_segmentation);
@@ -629,7 +636,7 @@ impl QuanpinDictionary {
                 visit(NineKeyPathRow::Dict(row, partial_segmentation));
             }
             emitted_rows = emitted_rows.saturating_add(row_count);
-            queried_prefixes.insert(partial_segmentation.to_owned(), row_count);
+            queried_prefixes.insert(partial_segmentation.to_owned(), (row_count, full_len));
         }
 
         if segments.len() >= 2 && Self::lattice_accepts_incomplete_segments(&segments) {
