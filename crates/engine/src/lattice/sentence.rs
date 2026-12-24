@@ -1,5 +1,6 @@
 //! 26 键全拼的增量原型。每次追加只查以本键结束的词，前面各列的路径保持不动。
 //! 反向拼音树允许在命中词条之前连续改键，词边与跨词路径共同使用三次预算。
+mod advance;
 mod context;
 mod worker;
 pub use context::{ContextJob, ContextResult};
@@ -473,6 +474,7 @@ pub struct SentenceSession<'a> {
     revision: Option<Arc<()>>,
     preceding: Arc<str>,
     prefix: Option<context::Prefix>,
+    advance: Option<advance::Advance>,
 }
 
 impl<'a> SentenceSession<'a> {
@@ -493,6 +495,7 @@ impl<'a> SentenceSession<'a> {
             result: None,
             contextual: false,
             prefix: None,
+            advance: None,
             pending: None,
             revision: None,
             preceding: Arc::from(""),
@@ -507,18 +510,25 @@ impl<'a> SentenceSession<'a> {
         self.revision = None;
         self.preceding = Arc::from("");
         self.prefix = None;
+        if let Some(a) = &mut self.advance {
+            *a = Default::default();
+        }
     }
 
     pub fn push(&mut self, key: u8, touch: Option<KeyTouch>) -> bool {
         if !self.decoder.push(key, touch) {
             return false;
         }
+        self.remember();
         self.refresh();
         true
     }
 
     pub fn pop(&mut self) -> bool {
         self.prefix = None;
+        if let Some(a) = &mut self.advance {
+            *a = Default::default();
+        }
         if !self.decoder.pop() {
             return false;
         }
@@ -529,6 +539,9 @@ impl<'a> SentenceSession<'a> {
     fn refresh(&mut self) {
         self.result = self.decoder.best();
         if self.contextual {
+            if self.promote() {
+                return;
+            }
             self.refresh_context();
             return;
         }

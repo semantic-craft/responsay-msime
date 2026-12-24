@@ -256,3 +256,102 @@ fn background_inference_never_owns_the_input_lock() {
     worker.shutdown().unwrap();
     assert!(session.best().is_none());
 }
+
+fn ahead_session(index: &SentenceIndex) -> SentenceSession<'_> {
+    let mut s = SentenceSession::incremental(index);
+    for c in b"woshinungyianla" {
+        assert!(s.push(*c, None));
+    }
+    s
+}
+
+#[test]
+fn one_key_ahead_reranks_a_three_edit_word_before_the_final_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut s = ahead_session(&data);
+    let request = s.request().unwrap();
+    let mut worker = SentenceSession::contextual(&data);
+    let mut model = Prefer {
+        target: "我试明天来",
+        context: "",
+    };
+    let answers = worker.forecast(&request, &mut model);
+    assert!(answers.iter().any(|a| a.winner == "我试明天来"));
+    s.accept(&request.revision, answers);
+    assert!(!s.advanced());
+    assert_eq!(s.raw(), "woshinungyianla");
+    assert!(s.push(b'i', None));
+    assert!(s.advanced());
+    assert!(!request.current());
+    assert_eq!(s.best().unwrap().text, "我试明天来");
+    assert_eq!(s.best().unwrap().edits, 3);
+    assert_eq!(s.raw(), "woshinungyianlai");
+    assert!(s.take_job().is_none());
+    assert!(s.pop());
+    assert!(!s.advanced());
+    assert_eq!(s.raw(), "woshinungyianla");
+}
+
+#[test]
+fn an_advance_cannot_cross_an_edit_or_move_to_another_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut worker = SentenceSession::contextual(&data);
+    let mut model = Prefer {
+        target: "我试明天来",
+        context: "",
+    };
+    for action in 0..6 {
+        let mut s = ahead_session(&data);
+        let request = s.request().unwrap();
+        let mut answers = worker.forecast(&request, &mut model);
+        assert!(!answers.is_empty());
+        match action {
+            0 => {
+                s.pop();
+                s.push(b'a', None);
+            }
+            1 => s.set_context("新上文"),
+            2 => {
+                s.clear();
+                for c in b"woshinungyianla" {
+                    s.push(*c, None);
+                }
+            }
+            3 => s = ahead_session(&data),
+            4 => {
+                for f in &mut answers {
+                    f.original.clear();
+                }
+            }
+            _ => {}
+        }
+        s.accept(&request.revision, answers);
+        assert!(s.push(if action == 5 { b'n' } else { b'i' }, None));
+        assert!(!s.advanced());
+    }
+}
+
+#[test]
+fn a_missed_deadline_never_changes_the_reading_or_blocks_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut s = ahead_session(&data);
+    let request = s.request().unwrap();
+    let mut worker = SentenceSession::contextual(&data);
+    let answers = worker.forecast(
+        &request,
+        &mut Prefer {
+            target: "我试明天来",
+            context: "",
+        },
+    );
+    assert!(s.push(b'i', None));
+    let before = s.best().unwrap().text.clone();
+    assert!(!answers.is_empty());
+    s.accept(&request.revision, answers);
+    assert_eq!(s.best().unwrap().text, before);
+    assert_eq!(s.best().unwrap().pinyin, "wo'shi'ming'tian'lai");
+    assert!(!s.advanced());
+}
