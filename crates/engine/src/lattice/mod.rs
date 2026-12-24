@@ -22,3 +22,6 @@ pub type LatticeLookup<'a> = dyn FnMut(&[String]) -> Vec<LatticeLexeme> + 'a;
 
 /// 按一次输入的字面最优路径规划纠错边。全拼传入绑定了自己词库和缓存的 `quanpin::typo_edges::collect_typo_edges`，双拼传入 `shuangpin::typo_edges::collect_shuangpin_typo_edges`。
 pub type TypoEdgeSource<'a> = dyn FnMut(&SentencePath) -> Vec<TypoEdge> + 'a;
+
+#[cfg(any(test, feature = "sentence-prototype"))]
+pub mod sentence;

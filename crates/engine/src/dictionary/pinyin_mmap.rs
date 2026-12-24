@@ -145,6 +145,31 @@ impl MmapPinyinStore {
             .get_or_init(|| store.verify_integrity().is_ok()))
         .then_some(store)
     }
+    /// 只在构建实验索引时遍历主表，复用映射的长度检查和禁词表。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn sentence_rows(&self, mut visit: impl FnMut(&str, &str, usize)) -> Option<()> {
+        let m = &self.image;
+        for i in 0..m.s(3).len() / 12 - 1 {
+            let key = self.key(i)?;
+            let range = self.references(3, i, 12, m.s(4).len() / 8)?;
+            for p in range.take(5) {
+                let weight = m.w(4, p * 8 + 4);
+                if weight >= 10_000 {
+                    let text = self.value(p)?;
+                    if !self.offensive.is_offensive(text) {
+                        visit(key, text, weight);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn excludes_sentence(&self, words: &[String], text: &str) -> bool {
+        self.offensive.is_offensive_sentence(words, text)
+    }
+
     fn key(&self, i: usize) -> Option<&str> {
         let m = &self.image;
         if i >= m.s(3).len() / 12 - 1 {
