@@ -60,3 +60,6 @@ wana_kana = "=5.0.0"
 
 [lints]
 workspace = true
+
+[features]
+sentence-prototype = []

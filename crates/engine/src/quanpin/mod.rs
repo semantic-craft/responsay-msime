@@ -12,3 +12,6 @@ pub mod typo_edges;
 pub use dictionary::QuanpinDictionary;
 pub use engine::QuanpinEngine;
 pub use scheme::QuanpinScheme;
+
+#[cfg(test)]
+mod sentence_replay;

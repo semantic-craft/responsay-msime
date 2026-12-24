@@ -188,3 +188,7 @@ pub fn warm_quanpin_autocorrect() {
     let _ = pinyin::typos::syllable_typos("");
     quanpin::typo_edges::warm_syllable_trie();
 }
+
+/// 实验性整句解码器。宿主必须显式构造，默认会话的查询与上屏路径不变。
+#[cfg(any(test, feature = "sentence-prototype"))]
+pub use lattice::sentence;

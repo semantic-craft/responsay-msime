@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""从仓库有分词标注的 test 分区抽取整句，固定扰动生成顺序，输出给 Rust 回放。"""
+
+import argparse
+import random
+import re
+from pathlib import Path
+
+
+def sentences():
+    root = Path(__file__).resolve().parents[1] / "resources/eval"
+    for source in ["typing-chat-v1.tsv", "typing-tatoeba-v1.tsv"]:
+        for row in (root / source).read_text(encoding="utf-8").splitlines():
+            fields = row.split("\t")
+            if len(fields) < 5 or fields[2] != "test":
+                continue
+            tokens = fields[4].split()
+            while tokens and tokens[-1].startswith("~"):
+                tokens.pop()
+            if not all(re.fullmatch(r"[一-鿿]+=[a-z']+", t) for t in tokens):
+                continue
+            words = [t.split("=") for t in tokens]
+            goal = "".join(t[0] for t in words)
+            if 8 <= len(goal) <= 24:
+                yield fields[0], goal, words
+
+
+def cases(batch):
+    rng = random.Random(20261224)
+    rows = list(sentences())
+    rng.shuffle(rows)
+    seen = set()
+    keyboard = " qwertyuiop asdfghjkl zxcvbnm "
+    for uid, goal, words in rows:
+        offsets = []
+        raw = ""
+        for i, (word, spelling) in enumerate(words):
+            letters = spelling.replace("'", "")
+            if 0 < i < len(words) - 1 and len(word) >= 2 and len(letters) >= 4:
+                offsets.append(range(len(raw), len(raw) + len(letters)))
+            raw += letters
+        if goal in seen or not offsets or len(raw) > 128:
+            continue
+        seen.add(goal)
+        span = rng.choice(offsets)
+        sites = rng.sample(span, 3)
+        changed = list(raw)
+        group = [(goal, "clean", raw, raw, 0, uid)]
+        for n, pos in enumerate(sites, 1):
+            key = keyboard.index(raw[pos])
+            changed[pos] = rng.choice((keyboard[key - 1] + keyboard[key + 1]).strip())
+            if n >= 2:
+                typed = "".join(changed)
+                for kind in ("neighbor", "edge"):
+                    group.append((goal, kind + str(n), raw, typed, span.start, uid))
+                dropped = typed[:sites[0]] + typed[sites[0] + 1 :]
+                group.append((goal, "dropPlus" + str(n - 1), raw, dropped, span.start, uid))
+        if len(seen) > (batch - 1) * 200:
+            yield from group
+        if len(seen) == batch * 200:
+            return
+    raise ValueError("满足条件的句子不足 200 条")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch", type=int, choices=[1, 2], default=1)
+    args = parser.parse_args()
+    print("goal", "kind", "clean", "typed", "index", "id", sep="\t")
+    for case in cases(args.batch):
+        print(*case, sep="\t")
