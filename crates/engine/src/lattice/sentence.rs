@@ -2,6 +2,9 @@
 //! 反向拼音树允许在命中词条之前连续改键，词边与跨词路径共同使用三次预算。
 mod advance;
 mod context;
+mod frost;
+mod semantic;
+pub use frost::FrostOptions;
 mod worker;
 pub use context::{ContextJob, ContextResult};
 pub use worker::ContextWorker;
@@ -87,6 +90,8 @@ fn build(
 /// 词库和语言模型只在初始化时打开，可供多个输入序列复用。
 pub struct SentenceIndex {
     directory: std::path::PathBuf,
+    neural: bool,
+    frost: Option<frost::Frost>,
     nodes: Vec<Node>,
     words: Vec<Word>,
     store: Arc<MmapPinyinStore>,
@@ -95,6 +100,12 @@ pub struct SentenceIndex {
 }
 
 impl SentenceIndex {
+    /// 只在后台的预测词图中开启逐音节神经解码。即时路径不运行模型。
+    pub fn with_neural_search(mut self) -> Self {
+        self.neural = true;
+        self
+    }
+
     /// 在按键线程外构建。目录须是同一代的只读词库和二、三元表。
     pub fn load(directory: &Path) -> Option<Self> {
         let store =
@@ -136,6 +147,8 @@ impl SentenceIndex {
         build(&mut nodes, 0, &keys, 0, keys.len(), 0);
         Some(Self {
             directory: directory.to_owned(),
+            neural: false,
+            frost: None,
             nodes,
             words,
             store,
@@ -470,6 +483,7 @@ pub struct SentenceSession<'a> {
     literal: QuanpinDictionary,
     result: Option<Prediction>,
     contextual: bool,
+    beam: semantic::SemanticBeam,
     pending: Option<ContextJob>,
     revision: Option<Arc<()>>,
     preceding: Arc<str>,
@@ -494,6 +508,7 @@ impl<'a> SentenceSession<'a> {
             ),
             result: None,
             contextual: false,
+            beam: Default::default(),
             prefix: None,
             advance: None,
             pending: None,
@@ -503,6 +518,7 @@ impl<'a> SentenceSession<'a> {
     }
 
     pub fn clear(&mut self) {
+        self.beam = Default::default();
         self.decoder.keys.clear();
         self.decoder.columns.truncate(1);
         self.result = None;

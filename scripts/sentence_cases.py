@@ -28,12 +28,12 @@ def sentences(parts=("test",)):
 def cases(batch):
     rng = random.Random(20261224)
     # 后续选词复核排除前两批的全部原句，按同一规则生成新扰动。
-    fresh = batch in (3, 4)
+    fresh = batch in (3, 4, 5)
     rows = list(sentences(("dev", "warmup"))) if fresh else list(sentences())
     rng.shuffle(rows)
     excluded = {g for _, g, _ in sentences()} if fresh else set()
-    # 第四批只用于全程逐键回放，接着第三批同一打乱顺序再取三十二句。
-    start, stop = {3: (0, 200), 4: (200, 232)}.get(batch, ((batch - 1) * 200, batch * 200))
+    # 第四批只用于全程逐键回放，接着第三批同一打乱顺序再取三十二句。第五批接着取一百句，单独检查泛化。
+    start, stop = {3: (0, 200), 4: (200, 232), 5: (232, 332)}.get(batch, ((batch - 1) * 200, batch * 200))
     seen = set()
     keyboard = " qwertyuiop asdfghjkl zxcvbnm "
     for uid, goal, words in rows:
@@ -69,7 +69,7 @@ def cases(batch):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--batch", type=int, choices=[1, 2, 3, 4], default=1)
+    parser.add_argument("--batch", type=int, choices=[1, 2, 3, 4, 5], default=1)
     args = parser.parse_args()
     print("goal", "kind", "clean", "typed", "index", "id", sep="\t")
     for case in cases(args.batch):

@@ -784,6 +784,7 @@ dependencies = [
  "axum",
  "lru",
  "msime-engine",
+ "msime-onnx-rerank",
  "rusqlite",
  "serde",
  "serde_json",
