@@ -67,13 +67,16 @@ impl ContextWorker {
                     }
                     if let (Some(session), Some(request)) = (&mut preview, work.next) {
                         if request.current() {
-                            let forecasts = session.forecast(&request, &mut *model);
-                            if !forecasts.is_empty() && request.current() {
-                                let mut slot = shared.lock().unwrap();
-                                if slot.pending.is_none() {
-                                    slot.next = Some((request.revision, forecasts));
+                            let publish = |forecasts: Vec<Forecast>| {
+                                if !forecasts.is_empty() && request.current() {
+                                    let mut slot = shared.lock().unwrap();
+                                    if slot.pending.is_none() && request.current() {
+                                        slot.next = Some((request.revision.clone(), forecasts));
+                                    }
                                 }
-                            }
+                            };
+                            let forecasts = session.forecast(&request, &mut *model, publish);
+                            publish(forecasts);
                         }
                     }
                     let Some(mut job) = work.current else {
