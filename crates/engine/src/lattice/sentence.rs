@@ -1,5 +1,10 @@
 //! 26 键全拼的增量原型。每次追加只查以本键结束的词，前面各列的路径保持不动。
 //! 反向拼音树允许在命中词条之前连续改键，词边与跨词路径共同使用三次预算。
+mod context;
+mod worker;
+pub use context::{ContextJob, ContextResult};
+pub use worker::ContextWorker;
+
 use crate::assets::{BIGRAM_TABLE, MAIN_DICTIONARY, TRIGRAM_TABLE};
 use crate::dictionary::pinyin_mmap::MmapPinyinStore;
 use crate::lattice::ngram::{NgramTable, SENTENCE_START};
@@ -382,13 +387,21 @@ impl<'a> SentenceDecoder<'a> {
         {
             let dest = &mut out[spent + edit.count];
             for (rank, prev) in beam.iter().enumerate() {
+                // 前驱按二元分降序。即使给满表内最高搭配分也进不了束，余下前驱一并跳过。
+                let base = prev.score + w.prior - cost;
+                if dest.len() == WIDTH
+                    && base + BIGRAM * self.index.bigram.max_positive_score()
+                        <= dest[WIDTH - 1].score
+                {
+                    break;
+                }
                 let left = if start == 0 {
                     SENTENCE_START
                 } else {
                     &self.index.words[prev.word].text
                 };
                 let bi = self.index.bigram.bigram(left, &w.text);
-                let score = prev.score + w.prior - cost + BIGRAM * bi.max(0.);
+                let score = base + BIGRAM * bi.max(0.);
                 offer(
                     dest,
                     PathEnd {
@@ -455,6 +468,11 @@ pub struct SentenceSession<'a> {
     decoder: SentenceDecoder<'a>,
     literal: QuanpinDictionary,
     result: Option<Prediction>,
+    contextual: bool,
+    pending: Option<ContextJob>,
+    revision: Option<Arc<()>>,
+    preceding: Arc<str>,
+    prefix: Option<context::Prefix>,
 }
 
 impl<'a> SentenceSession<'a> {
@@ -473,6 +491,11 @@ impl<'a> SentenceSession<'a> {
                 Path::new(""),
             ),
             result: None,
+            contextual: false,
+            prefix: None,
+            pending: None,
+            revision: None,
+            preceding: Arc::from(""),
         }
     }
 
@@ -480,6 +503,10 @@ impl<'a> SentenceSession<'a> {
         self.decoder.keys.clear();
         self.decoder.columns.truncate(1);
         self.result = None;
+        self.pending = None;
+        self.revision = None;
+        self.preceding = Arc::from("");
+        self.prefix = None;
     }
 
     pub fn push(&mut self, key: u8, touch: Option<KeyTouch>) -> bool {
@@ -491,6 +518,7 @@ impl<'a> SentenceSession<'a> {
     }
 
     pub fn pop(&mut self) -> bool {
+        self.prefix = None;
         if !self.decoder.pop() {
             return false;
         }
@@ -500,6 +528,10 @@ impl<'a> SentenceSession<'a> {
 
     fn refresh(&mut self) {
         self.result = self.decoder.best();
+        if self.contextual {
+            self.refresh_context();
+            return;
+        }
         let Some(prediction) = self.result.as_mut().filter(|r| r.edits == 0) else {
             return;
         };

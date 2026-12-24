@@ -165,6 +165,19 @@ impl MmapPinyinStore {
         Some(())
     }
 
+    /// 后台只补查与已选音节完全相同的词，不做模糊或前缀匹配。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn homophones(&self, key: &str, syllables: usize, limit: usize) -> Vec<DictRow> {
+        let Some(table) = key
+            .bytes()
+            .next()
+            .and_then(|b| crate::format::quanpin_table(syllables, b))
+        else {
+            return Vec::new();
+        };
+        self.exact(&table, key, limit)
+    }
+
     #[cfg(any(test, feature = "sentence-prototype"))]
     pub(crate) fn excludes_sentence(&self, words: &[String], text: &str) -> bool {
         self.offensive.is_offensive_sentence(words, text)
