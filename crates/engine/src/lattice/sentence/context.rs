@@ -6,8 +6,10 @@ use crate::ordering::{rerank_context, CandidateScorer};
 use std::sync::Arc;
 
 const POOL: usize = 12;
+type Plan = (String, Arc<super::advance::Boundary>, String, ContextJob);
 
 struct Candidate {
+    bonus: f32,
     text: String,
     prior: f32,
     // 备选在后台校验词边界。同步展示的首选必须已通过校验。
@@ -92,26 +94,28 @@ impl ContextJob {
         if scores.len() != phrases.len() || scores.iter().any(|s| !s.is_finite()) {
             return None;
         }
-        self.choose(&scores, length, model.static_evidence_weight())
+        let (leader, confident) = self.choose(&scores, length, model.static_evidence_weight());
+        Some(ContextResult {
+            revision: self.revision,
+            winner: self.choices.into_iter().nth(leader)?.text,
+            confident,
+        })
     }
 
-    fn choose(self, scores: &[f32], length: usize, weight: f64) -> Option<ContextResult> {
+    fn choose(&self, scores: &[f32], length: usize, weight: f64) -> (usize, bool) {
         let weight = weight.clamp(0., 1.) as f32;
         let mut leader = 0;
         let mut margin = 0.5;
         for i in 1..scores.len() {
             let delta = (scores[i] - scores[0]) * length as f32 * (1. - weight)
-                + weight * (self.choices[i].prior - self.choices[0].prior).clamp(-6., 6.);
+                + weight * (self.choices[i].prior - self.choices[0].prior).clamp(-6., 6.)
+                + (self.choices[i].bonus - self.choices[0].bonus);
             if delta > margin {
                 leader = i;
                 margin = delta;
             }
         }
-        Some(ContextResult {
-            revision: self.revision,
-            winner: self.choices.into_iter().nth(leader)?.text,
-            confident: leader != 0 && margin >= 1.,
-        })
+        (leader, leader != 0 && margin >= 1.)
     }
 }
 
@@ -135,10 +139,66 @@ impl<'a> SentenceSession<'a> {
         session
     }
 
+    /// 回放诊断入口。在输入线程外调用，仅处理本会话刚取出的任务。
+    pub fn prepare_semantic(&mut self, job: &mut ContextJob, model: &mut dyn CandidateScorer) {
+        if self
+            .revision
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &job.revision))
+        {
+            let reading = job.pinyin.clone();
+            job.expand();
+            self.expand_semantic(job, &reading, model, || true);
+        }
+    }
+
+    fn expand_semantic(
+        &mut self,
+        job: &mut ContextJob,
+        reading: &str,
+        model: &mut dyn CandidateScorer,
+        current: impl Fn() -> bool,
+    ) {
+        let index = self.decoder.index;
+        if !index.neural || reading.is_empty() {
+            return;
+        }
+        let paths = self
+            .beam
+            .search(index, reading, &job.preceding, model, &current);
+        if !current() {
+            return;
+        }
+        let top = job
+            .choices
+            .iter()
+            .map(|c| c.prior)
+            .fold(f32::NEG_INFINITY, f32::max);
+        for text in paths {
+            if text.chars().count() == job.choices[0].text.chars().count()
+                && !job.choices.iter().any(|c| c.text == *text)
+            {
+                job.choices.push(Candidate {
+                    // 纯语言模型新拼的路径缺少整句词图背书，额外要求明确优势。
+                    bonus: -0.8,
+                    text: text.clone(),
+                    prior: top - 6.,
+                    unchecked: None,
+                });
+            }
+        }
+        if let Some(pack) = &index.frost {
+            for c in &mut job.choices {
+                c.bonus += pack.bonus(&c.text);
+            }
+        }
+    }
+
     pub(super) fn forecast(
         &mut self,
         request: &super::advance::Request,
         model: &mut dyn CandidateScorer,
+        mut publish: impl FnMut(Vec<super::advance::Forecast>),
     ) -> Vec<super::advance::Forecast> {
         let mut plans = Vec::new();
         for (reading, boundary) in request.alternatives() {
@@ -187,6 +247,33 @@ impl<'a> SentenceSession<'a> {
         if plans.is_empty() || !request.current() {
             return Vec::new();
         }
+        if self.decoder.index.neural {
+            // 冷启动或读音大幅改变时，先交付普通预测。即使新词图还未走完，
+            // 空格也能拿到已完成的候选。前缀可复用时只打一次整句分。
+            if plans.iter().any(|(reading, _, _, _)| {
+                self.beam
+                    .cold(reading, &request.preceding, model.context_length())
+            }) {
+                publish(Self::rank(&plans, request, model));
+            }
+            for (reading, _, _, job) in &mut plans {
+                if !request.current() {
+                    return Vec::new();
+                }
+                self.expand_semantic(job, reading, model, || request.current());
+            }
+        }
+        if !request.current() {
+            return Vec::new();
+        }
+        Self::rank(&plans, request, model)
+    }
+
+    fn rank(
+        plans: &[Plan],
+        request: &super::advance::Request,
+        model: &mut dyn CandidateScorer,
+    ) -> Vec<super::advance::Forecast> {
         // 同批的句子共用未改动的前缀，末字不同不需要重复执行前缀网络。
         let phrases: Vec<_> = plans
             .iter()
@@ -207,16 +294,14 @@ impl<'a> SentenceSession<'a> {
         for (reading, boundary, original, job) in plans {
             let end = offset + job.choices.len();
             let length = job.choices[0].text.chars().count();
-            if let Some(result) =
-                job.choose(&scores[offset..end], length, model.static_evidence_weight())
-            {
-                forecasts.push(super::advance::Forecast {
-                    reading,
-                    boundary,
-                    winner: result.winner,
-                    original,
-                });
-            }
+            let (leader, _) =
+                job.choose(&scores[offset..end], length, model.static_evidence_weight());
+            forecasts.push(super::advance::Forecast {
+                reading: reading.clone(),
+                boundary: boundary.clone(),
+                winner: job.choices[leader].text.clone(),
+                original: original.clone(),
+            });
             offset = end;
         }
         forecasts
@@ -312,6 +397,7 @@ impl<'a> SentenceSession<'a> {
                 strong_phrase = anchored_change(&prediction.text, &row.sentence_words);
             }
             choices.push(Candidate {
+                bonus: 0.,
                 text: row.word.to_string(),
                 prior: row.weight as f32 / 1000.,
                 unchecked: (!first).then_some(row.sentence_words),
@@ -332,6 +418,7 @@ impl<'a> SentenceSession<'a> {
             && !choices.iter().any(|c| c.text == compact)
         {
             choices.push(Candidate {
+                bonus: 0.,
                 text: compact,
                 prior: prior - 6.,
                 unchecked: None,
@@ -512,6 +599,7 @@ impl ContextJob {
         for (delta, text) in options.into_iter().take(10) {
             if !self.choices.iter().any(|c| c.text == text) {
                 self.choices.push(Candidate {
+                    bonus: 0.,
                     text,
                     prior: top - 4. + delta.clamp(-2., 1.),
                     unchecked: None,
@@ -549,6 +637,7 @@ mod tests {
         let mut job = ContextJob {
             revision: Arc::new(()),
             choices: vec![Candidate {
+                bonus: 0.,
                 text: "我闲在来".into(),
                 prior: 0.,
                 unchecked: None,
@@ -560,6 +649,7 @@ mod tests {
         };
         // 即使尚未展开，诊断接口也不能泄出被过滤的备选。
         job.choices.push(Candidate {
+            bonus: 0.,
             text: "别鸡巴".into(),
             prior: 100.,
             unchecked: Some(vec!["别".into(), "鸡".into(), "巴".into()]),

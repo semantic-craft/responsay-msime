@@ -32,6 +32,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     )?;
     let index = SentenceIndex::load(&PathBuf::from(env::var("LEX")?)).ok_or("读取词库失败")?;
+    let index = if env::var_os("NEURAL").is_some() {
+        index.with_neural_search()
+    } else {
+        index
+    };
+    let index = if let Some(dir) = env::var_os("FROST_DIR") {
+        index.with_frost(
+            &PathBuf::from(dir),
+            msime_engine::sentence::FrostOptions {
+                words: env::var_os("FROST_WORDS").is_some(),
+                wanxiang: env::var_os("WANXIANG").is_some(),
+                semantic: env::var_os("LNS6").is_some(),
+            },
+        )?
+    } else {
+        index
+    };
     let index = Arc::new(index);
     let incremental = env::var_os("INCREMENTAL").is_some();
     let tail = env::var("TAIL_KEYS")
@@ -132,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else if let Some(mut job) = session.take_job() {
             let start = Instant::now();
-            job.expand();
+            session.prepare_semantic(&mut job, model.as_mut().unwrap());
             pool = job.alternatives().collect::<Vec<_>>().join("|");
             let updated = job.score(model.as_mut().unwrap()).ok_or("模型打分失败")?;
             assert!(session.apply(updated));
