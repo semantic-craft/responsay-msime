@@ -681,6 +681,17 @@ impl QuanpinDictionary {
         self.nine_key_segments = segments;
     }
 
+    /// 实验会话复用按音节查词的缓存和只读词图。此处只接收已解出的完整全拼。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn sentence_alternatives_for(&mut self, reading: &str) -> Vec<WordItem> {
+        let segments: Vec<_> = reading.split('\'').map(String::from).collect();
+        let mut rows = Vec::new();
+        if self.fast_span_cache.is_some() && has_only_complete_pinyin_segments(&segments) {
+            self.merge_nine_key_sentences_fast(&mut rows, reading, &segments);
+        }
+        rows
+    }
+
     /// 九键只读直通整句解码：使用零拷贝借用图、直映二元缓存与借用前缀束缓存。
     fn merge_nine_key_sentences_fast(
         &mut self,

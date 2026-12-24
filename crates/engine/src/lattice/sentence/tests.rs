@@ -119,3 +119,140 @@ fn session_keeps_the_snapshot_and_raw_keys_until_cleared() {
     assert!(session.pop());
     assert_eq!(session.raw(), "womingtianla");
 }
+
+use crate::ordering::CandidateScorer;
+
+struct Prefer {
+    target: &'static str,
+    context: &'static str,
+}
+
+impl CandidateScorer for Prefer {
+    fn context_length(&self) -> usize {
+        96
+    }
+    fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+        assert_eq!(context, self.context);
+        candidates
+            .iter()
+            .map(|text| if *text == self.target { 0. } else { -10. })
+            .collect()
+    }
+}
+
+fn contest<'a>(data: &'a SentenceIndex) -> SentenceSession<'a> {
+    let mut session = SentenceSession::contextual(data);
+    for b in b"woshilai" {
+        assert!(session.push(*b, None));
+    }
+    session
+}
+
+#[test]
+fn context_can_only_select_a_full_sentence_of_the_same_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut session = contest(&data);
+    session.set_context("前文");
+    let reading = session.best().unwrap().pinyin.clone();
+    let job = session.take_job().unwrap();
+    assert!(job.alternatives().any(|s| s == "我试来"));
+    assert!(job.alternatives().any(|s| s == "我市来"));
+    let result = job
+        .score(&mut Prefer {
+            target: "我市来",
+            context: "前文",
+        })
+        .unwrap();
+    assert!(session.apply(result));
+    assert_eq!(session.best().unwrap().text, "我市来");
+    assert_eq!(session.best().unwrap().pinyin, reading);
+    assert_eq!(session.raw(), "woshilai");
+}
+
+#[test]
+fn same_text_is_not_a_revision_after_edit_reset_or_context_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut session = contest(&data);
+    let mut scorer = Prefer {
+        target: "我试来",
+        context: "",
+    };
+    let job = session.take_job().unwrap();
+    session.pop();
+    session.push(b'i', None);
+    assert!(!session.apply(job.score(&mut scorer).unwrap()));
+    let job = session.take_job().unwrap();
+    session.set_context("另一句");
+    assert!(!session.apply(job.score(&mut scorer).unwrap()));
+    let job = session.take_job().unwrap();
+    session.clear();
+    for b in b"woshilai" {
+        session.push(*b, None);
+    }
+    scorer.context = "另一句";
+    assert!(!session.apply(job.score(&mut scorer).unwrap()));
+    let other = contest(&data).take_job().unwrap();
+    scorer.context = "";
+    assert!(!session.apply(other.score(&mut scorer).unwrap()));
+}
+
+#[test]
+fn bad_scores_leave_the_snapshot_and_alignment_untouched() {
+    struct Broken;
+    impl CandidateScorer for Broken {
+        fn context_length(&self) -> usize {
+            64
+        }
+        fn log_probabilities(&mut self, _: &str, words: &[&str]) -> Vec<f32> {
+            vec![f32::NAN; words.len()]
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut session = contest(&data);
+    let before = session.best().unwrap().text.clone();
+    assert!(session.take_job().unwrap().score(&mut Broken).is_none());
+    assert_eq!(session.best().unwrap().text, before);
+    session.clear();
+    for b in b"wonungyianlai" {
+        session.push(*b, None);
+    }
+    let p = session.best().unwrap();
+    assert_eq!(p.edits, 3);
+    assert_eq!(p.changes.len(), 3);
+    assert_eq!(session.raw(), "wonungyianlai");
+}
+
+#[test]
+fn background_inference_never_owns_the_input_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl CandidateScorer for Blocked {
+        fn context_length(&self) -> usize {
+            64
+        }
+        fn log_probabilities(&mut self, _: &str, words: &[&str]) -> Vec<f32> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(4)).unwrap();
+            vec![0.; words.len()]
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = fixture(&dir);
+    let mut session = contest(&data);
+    let (start, started) = mpsc::channel();
+    let (finish, wait) = mpsc::channel();
+    let worker = ContextWorker::start(Box::new(Blocked(start, wait))).unwrap();
+    assert!(worker.submit(&mut session));
+    started.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(!worker.poll(&mut session));
+    assert!(session.push(b'w', None));
+    assert!(session.pop());
+    session.clear();
+    finish.send(()).unwrap();
+    worker.shutdown().unwrap();
+    assert!(session.best().is_none());
+}

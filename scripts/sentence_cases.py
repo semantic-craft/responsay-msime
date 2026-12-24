@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从仓库有分词标注的 test 分区抽取整句，固定扰动生成顺序，输出给 Rust 回放。"""
+"""从仓库有分词标注的语料分区抽取整句，固定扰动生成顺序，输出给 Rust 回放。"""
 
 import argparse
 import random
@@ -7,12 +7,12 @@ import re
 from pathlib import Path
 
 
-def sentences():
+def sentences(parts=("test",)):
     root = Path(__file__).resolve().parents[1] / "resources/eval"
     for source in ["typing-chat-v1.tsv", "typing-tatoeba-v1.tsv"]:
         for row in (root / source).read_text(encoding="utf-8").splitlines():
             fields = row.split("\t")
-            if len(fields) < 5 or fields[2] != "test":
+            if len(fields) < 5 or fields[2] not in parts:
                 continue
             tokens = fields[4].split()
             while tokens and tokens[-1].startswith("~"):
@@ -27,8 +27,13 @@ def sentences():
 
 def cases(batch):
     rng = random.Random(20261224)
-    rows = list(sentences())
+    # 后续选词复核排除前两批的全部原句，按同一规则生成新扰动。
+    fresh = batch == 3
+    rows = list(sentences(("dev", "warmup"))) if fresh else list(sentences())
     rng.shuffle(rows)
+    excluded = {g for _, g, _ in sentences()} if fresh else set()
+    if fresh:
+        batch = 1
     seen = set()
     keyboard = " qwertyuiop asdfghjkl zxcvbnm "
     for uid, goal, words in rows:
@@ -39,7 +44,7 @@ def cases(batch):
             if 0 < i < len(words) - 1 and len(word) >= 2 and len(letters) >= 4:
                 offsets.append(range(len(raw), len(raw) + len(letters)))
             raw += letters
-        if goal in seen or not offsets or len(raw) > 128:
+        if goal in excluded or goal in seen or not offsets or len(raw) > 128:
             continue
         seen.add(goal)
         span = rng.choice(offsets)
@@ -64,7 +69,7 @@ def cases(batch):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--batch", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--batch", type=int, choices=[1, 2, 3], default=1)
     args = parser.parse_args()
     print("goal", "kind", "clean", "typed", "index", "id", sep="\t")
     for case in cases(args.batch):
