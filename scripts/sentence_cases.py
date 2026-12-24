@@ -28,12 +28,12 @@ def sentences(parts=("test",)):
 def cases(batch):
     rng = random.Random(20261224)
     # 后续选词复核排除前两批的全部原句，按同一规则生成新扰动。
-    fresh = batch == 3
+    fresh = batch in (3, 4)
     rows = list(sentences(("dev", "warmup"))) if fresh else list(sentences())
     rng.shuffle(rows)
     excluded = {g for _, g, _ in sentences()} if fresh else set()
-    if fresh:
-        batch = 1
+    # 第四批只用于全程逐键回放，接着第三批同一打乱顺序再取三十二句。
+    start, stop = {3: (0, 200), 4: (200, 232)}.get(batch, ((batch - 1) * 200, batch * 200))
     seen = set()
     keyboard = " qwertyuiop asdfghjkl zxcvbnm "
     for uid, goal, words in rows:
@@ -60,16 +60,16 @@ def cases(batch):
                     group.append((goal, kind + str(n), raw, typed, span.start, uid))
                 dropped = typed[:sites[0]] + typed[sites[0] + 1 :]
                 group.append((goal, "dropPlus" + str(n - 1), raw, dropped, span.start, uid))
-        if len(seen) > (batch - 1) * 200:
+        if len(seen) > start:
             yield from group
-        if len(seen) == batch * 200:
+        if len(seen) == stop:
             return
-    raise ValueError("满足条件的句子不足 200 条")
+    raise ValueError("满足条件的句子不足")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--batch", type=int, choices=[1, 2, 3], default=1)
+    parser.add_argument("--batch", type=int, choices=[1, 2, 3, 4], default=1)
     args = parser.parse_args()
     print("goal", "kind", "clean", "typed", "index", "id", sep="\t")
     for case in cases(args.batch):

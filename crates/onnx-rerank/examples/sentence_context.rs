@@ -2,6 +2,7 @@
 use msime_engine::sentence::{ContextWorker, SentenceIndex, SentenceSession};
 use msime_engine::touch::KeyTouch;
 use msime_onnx_rerank::OnnxScorer;
+use std::sync::Arc;
 use std::{env, fs, io::Write, path::PathBuf, time::Instant};
 
 fn touches(row: &[&str]) -> Vec<KeyTouch> {
@@ -31,6 +32,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     )?;
     let index = SentenceIndex::load(&PathBuf::from(env::var("LEX")?)).ok_or("读取词库失败")?;
+    let index = Arc::new(index);
+    let incremental = env::var_os("INCREMENTAL").is_some();
+    let tail = env::var("TAIL_KEYS")
+        .ok()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(usize::MAX);
     let mut out = std::io::BufWriter::new(fs::File::create(env::var("OUTPUT")?)?);
     let baseline = env::var_os("BASELINE").is_some();
     // GAP_US 模拟末键到空格的固定间隔，期间不查模型是否完成。零表示立即空格。
@@ -45,12 +53,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?
         .unwrap_or(0);
     let worker = if gap.is_some() && !baseline {
-        Some(ContextWorker::start(Box::new(model.take().unwrap()))?)
+        let model = Box::new(model.take().unwrap());
+        Some(if incremental {
+            ContextWorker::incremental(model, index.clone())?
+        } else {
+            ContextWorker::start(model)?
+        })
     } else {
         None
     };
+    let timing = env::var_os("TIMING").is_some();
     let mut session = if baseline {
         SentenceSession::new(&index)
+    } else if incremental {
+        SentenceSession::incremental(&index)
     } else {
         SentenceSession::contextual(&index)
     };
@@ -59,13 +75,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session.clear();
         let mut times = Vec::new();
         let mut last = Instant::now();
+        let mut interval = 0;
+        let mut previous = last;
         for (i, (key, touch)) in row[3].bytes().zip(touches(&row)).enumerate() {
-            if i > 0 && pace > 0 {
+            if i > 0 && pace > 0 && row[3].len() - i <= tail {
                 std::thread::sleep(
-                    std::time::Duration::from_micros(pace).saturating_sub(last.elapsed()),
+                    std::time::Duration::from_micros(pace).saturating_sub(previous.elapsed()),
                 );
             }
             let start = Instant::now();
+            interval = (start - previous).as_nanos();
+            previous = start;
             if let Some(worker) = &worker {
                 worker.poll(&mut session);
             }
@@ -75,30 +95,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             std::hint::black_box(session.best());
             last = Instant::now();
-            times.push((last - start).as_nanos().to_string());
+            times.push((last - start).as_nanos());
         }
+        // 立即空格先轮询，再复制首选和读音，统计工作不给模型额外的时间。
+        let mut elapsed = 0;
+        let mut applied = false;
+        let mut poll_ns = 0;
+        if gap == Some(0) {
+            let start = Instant::now();
+            elapsed = (start - last).as_nanos();
+            if let Some(worker) = &worker {
+                applied = worker.poll(&mut session);
+            }
+            std::hint::black_box(session.best());
+            poll_ns = start.elapsed().as_nanos();
+        }
+        let advanced = session.advanced();
         let fast = session.best().map(|p| p.text.clone()).unwrap_or_default();
         let canonical = session
             .best()
             .map(|p| p.pinyin.replace('\'', ""))
             .unwrap_or_default();
         let mut pool = String::new();
-        let mut elapsed = 0;
-        let mut applied = false;
-        let mut poll_ns = 0;
         if let Some(us) = gap {
             if us > 0 {
                 std::thread::sleep(
                     std::time::Duration::from_micros(us).saturating_sub(last.elapsed()),
                 );
+                elapsed = last.elapsed().as_nanos();
+                let start = Instant::now();
+                if let Some(worker) = &worker {
+                    applied = worker.poll(&mut session);
+                }
+                std::hint::black_box(session.best());
+                poll_ns = start.elapsed().as_nanos();
             }
-            elapsed = last.elapsed().as_nanos();
-            let start = Instant::now();
-            if let Some(worker) = &worker {
-                applied = worker.poll(&mut session);
-            }
-            std::hint::black_box(session.best());
-            poll_ns = start.elapsed().as_nanos();
         } else if let Some(mut job) = session.take_job() {
             let start = Instant::now();
             job.expand();
@@ -108,10 +139,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             elapsed = start.elapsed().as_nanos();
         }
         let best = session.best().map_or("", |p| p.text.as_str());
+        let extra = if timing {
+            format!("\t{advanced}\t{interval}")
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "{fast}\t{}\t{canonical}\t{best}\t{elapsed}\t{pool}\t{applied}\t{poll_ns}",
-            times.join(",")
+            "{fast}\t{}\t{canonical}\t{best}\t{elapsed}\t{pool}\t{applied}\t{poll_ns}{extra}",
+            times
+                .iter()
+                .map(u128::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
         )?;
     }
     if let Some(worker) = worker {

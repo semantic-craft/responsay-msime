@@ -92,7 +92,11 @@ impl ContextJob {
         if scores.len() != phrases.len() || scores.iter().any(|s| !s.is_finite()) {
             return None;
         }
-        let weight = model.static_evidence_weight().clamp(0., 1.) as f32;
+        self.choose(&scores, length, model.static_evidence_weight())
+    }
+
+    fn choose(self, scores: &[f32], length: usize, weight: f64) -> Option<ContextResult> {
+        let weight = weight.clamp(0., 1.) as f32;
         let mut leader = 0;
         let mut margin = 0.5;
         for i in 1..scores.len() {
@@ -122,6 +126,102 @@ impl<'a> SentenceSession<'a> {
         session
     }
 
+    /// 提前计算模式必须配合使用同一词库快照的工作线程。
+    pub fn incremental(index: &'a SentenceIndex) -> Self {
+        let mut session = Self::contextual(index);
+        // 输入线程只负责即时回退；完整的十二条同音路径留在预计算线程。
+        session.literal.set_sentence_pool(0);
+        session.advance = Some(Default::default());
+        session
+    }
+
+    pub(super) fn forecast(
+        &mut self,
+        request: &super::advance::Request,
+        model: &mut dyn CandidateScorer,
+    ) -> Vec<super::advance::Forecast> {
+        let mut plans = Vec::new();
+        for (reading, boundary) in request.alternatives() {
+            if !request.current() {
+                return Vec::new();
+            }
+            // 只在工作线程按修复后的拼音推进，复用前缀的词图与回溯列。
+            // 两种切词的同音候选都要保留，不能只看完整词库的前十二条。
+            let same = self
+                .decoder
+                .keys
+                .iter()
+                .map(|k| k.key)
+                .zip(reading.bytes().filter(|b| *b != b'\''))
+                .take_while(|(a, b)| a == b)
+                .count();
+            while self.decoder.keys.len() > same {
+                self.decoder.pop();
+            }
+            for key in reading.bytes().filter(|b| *b != b'\'').skip(same) {
+                if !self.decoder.push(key, None) {
+                    break;
+                }
+            }
+            let Some(mut p) = self.decoder.best() else {
+                continue;
+            };
+            if p.edits != 0 || p.pinyin != reading {
+                continue;
+            }
+            let compact = p.text.clone();
+            p.changes.clone_from(&boundary.changes);
+            p.edits = p.changes.len();
+            self.result = Some(p);
+            self.preceding = request.preceding.clone();
+            self.refresh_context();
+            let Some(mut job) = self.take_job() else {
+                continue;
+            };
+            if job.pinyin != reading {
+                continue;
+            }
+            job.expand();
+            plans.push((reading, boundary, compact, job));
+        }
+        if plans.is_empty() || !request.current() {
+            return Vec::new();
+        }
+        // 同批的句子共用未改动的前缀，末字不同不需要重复执行前缀网络。
+        let phrases: Vec<_> = plans
+            .iter()
+            .flat_map(|(_, _, _, j)| j.alternatives())
+            .collect();
+        let longest = phrases
+            .iter()
+            .map(|p| p.chars().count())
+            .max()
+            .unwrap_or_default();
+        let context = rerank_context(&request.preceding, model.context_length(), longest);
+        let scores = model.log_probabilities(context, &phrases);
+        if scores.len() != phrases.len() || scores.iter().any(|v| !v.is_finite()) {
+            return Vec::new();
+        }
+        let mut offset = 0;
+        let mut forecasts = Vec::new();
+        for (reading, boundary, original, job) in plans {
+            let end = offset + job.choices.len();
+            let length = job.choices[0].text.chars().count();
+            if let Some(result) =
+                job.choose(&scores[offset..end], length, model.static_evidence_weight())
+            {
+                forecasts.push(super::advance::Forecast {
+                    reading,
+                    boundary,
+                    winner: result.winner,
+                    original,
+                });
+            }
+            offset = end;
+        }
+        forecasts
+    }
+
     /// 上文改变使旧语义结果失效，清空输入时一并清除。
     pub fn set_context(&mut self, text: &str) {
         let suffix = text
@@ -131,6 +231,9 @@ impl<'a> SentenceSession<'a> {
             .map_or(text, |(start, _)| &text[start..]);
         if self.contextual && self.preceding.as_ref() != suffix {
             self.prefix = None;
+            if let Some(a) = &mut self.advance {
+                *a = Default::default();
+            }
             self.preceding = Arc::from(suffix);
             self.refresh();
         }
@@ -144,6 +247,7 @@ impl<'a> SentenceSession<'a> {
         };
         let compact = prediction.text.clone();
         let reading = prediction.pinyin.clone();
+        let mut checked_head = false;
         let rows = if prediction.edits == 0 {
             // 无错时沿用完整切分。精简索引可能把专名拆成另一组合法音节。
             let raw = self.decoder.raw();
@@ -165,6 +269,7 @@ impl<'a> SentenceSession<'a> {
                 {
                     return;
                 }
+                checked_head = true;
                 prediction.text = head.word.to_string();
                 prediction.pinyin = head.canonical_pinyin.to_string();
                 if !head.sentence_association || head.fixed_position != 0 {
@@ -181,7 +286,7 @@ impl<'a> SentenceSession<'a> {
         }
         let mut choices = Vec::with_capacity(POOL + 1);
         let mut strong_phrase = false;
-        for row in rows.into_iter().take(POOL) {
+        for (position, row) in rows.into_iter().take(POOL).enumerate() {
             if !row.sentence_association
                 || row.canonical_pinyin.as_str() != prediction.pinyin
                 || row.word.chars().count() != length
@@ -194,6 +299,7 @@ impl<'a> SentenceSession<'a> {
             // 第一条可能立即展示。其余行只在后台处理，避免每个按键都检查整池。
             let first = choices.is_empty();
             if first
+                && !(checked_head && position == 0)
                 && self
                     .decoder
                     .index
