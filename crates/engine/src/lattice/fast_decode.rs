@@ -22,7 +22,6 @@ use super::ngram::{BigramPrefix, NgramTable, SENTENCE_START};
 
 /// 直映二元分缓存槽位（65536 槽 × (8 + 4) 字节 = 768 KiB），分离键/值数组提升缓存行密度且永不整表清空。
 const FAST_BIGRAM_SLOTS: usize = 1 << 16;
-const FAST_BIGRAM_MASK: usize = FAST_BIGRAM_SLOTS - 1;
 
 /// 九键前缀束缓存容量：覆盖相邻两键的全部主切分与种子路径。
 const FAST_BEAM_PREFIX_CAPACITY: usize = 64;
@@ -81,17 +80,21 @@ pub(crate) struct FastBigramCache {
 
 impl Default for FastBigramCache {
     fn default() -> Self {
-        Self {
-            table: 0,
-            keys: vec![0u64; FAST_BIGRAM_SLOTS].into_boxed_slice(),
-            vals: vec![0.0f32; FAST_BIGRAM_SLOTS].into_boxed_slice(),
-            bigram_rows: Vec::new(),
-            row_prefixes: Vec::new(),
-        }
+        Self::with_slots(FAST_BIGRAM_SLOTS)
     }
 }
 
 impl FastBigramCache {
+    pub(crate) fn with_slots(slots: usize) -> Self {
+        assert!(slots.is_power_of_two());
+        Self {
+            table: 0,
+            keys: vec![0u64; slots].into_boxed_slice(),
+            vals: vec![0.0f32; slots].into_boxed_slice(),
+            bigram_rows: Vec::new(),
+            row_prefixes: Vec::new(),
+        }
+    }
     #[inline]
     fn prepare_table(&mut self, table: &Arc<NgramTable>) {
         let address = Arc::as_ptr(table) as usize;
@@ -106,7 +109,7 @@ impl FastBigramCache {
         if key == 0 {
             return table.score(0);
         }
-        let idx = (key as usize) & FAST_BIGRAM_MASK;
+        let idx = (key as usize) & (self.keys.len() - 1);
         if self.keys[idx] == key {
             return self.vals[idx];
         }
@@ -174,12 +177,26 @@ struct FastSavedBeam {
     columns: Vec<Vec<FastSavedHyp>>,
 }
 
-#[derive(Default)]
 pub(crate) struct FastBeamPrefixCache {
     entries: VecDeque<FastSavedBeam>,
+    capacity: usize,
+}
+
+impl Default for FastBeamPrefixCache {
+    fn default() -> Self {
+        Self::with_capacity(FAST_BEAM_PREFIX_CAPACITY)
+    }
 }
 
 impl FastBeamPrefixCache {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -285,7 +302,7 @@ impl FastBeamPrefixCache {
         }
         self.entries
             .retain(|entry| entry.syllables.as_slice() != syllables);
-        if self.entries.len() >= FAST_BEAM_PREFIX_CAPACITY {
+        if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
         self.entries.push_back(FastSavedBeam {

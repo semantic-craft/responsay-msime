@@ -58,6 +58,11 @@ pub struct OnnxScorer {
     vocabulary: Vocabulary,
     prefixes: PrefixCache,
     cache: Option<Cache>,
+    // 普通输入沿用原有上限。内存受限的整句工作线程可以提前重建缓存。
+    #[cfg(feature = "sentence-prototype")]
+    prefix_limit: usize,
+    #[cfg(feature = "sentence-prototype")]
+    edges: Option<crate::edges::EdgeMemo>,
     /// 缓存是为哪段上文编码的。
     context: Option<String>,
     /// [`Self::fits_keystroke_budget`] 量过、且在预算之内；[`CandidateScorer::scores_prediction_pool_within_keystroke_budget`] 报的就是它。
@@ -128,6 +133,10 @@ impl OnnxScorer {
             info,
             prefixes: PrefixCache::default(),
             cache: None,
+            #[cfg(feature = "sentence-prototype")]
+            prefix_limit: PREFIX_LIMIT,
+            #[cfg(feature = "sentence-prototype")]
+            edges: None,
             context: None,
             within_keystroke_budget: false,
             sentence_pool: msime_engine::ordering::SENTENCE_POOL,
@@ -137,6 +146,20 @@ impl OnnxScorer {
     /// 让引擎每条切分至少解出 `paths` 条整句读法交给这个打分器比较（[`CandidateScorer::sentence_pool`]），最多 [`msime_engine::ordering::MAX_SENTENCE_POOL`]。比较的条数越多越准，模型的耗时也随之增长，所以由宿主按自测速度定（host-api 的 `sentence_pool_for`）。
     pub fn set_sentence_pool(&mut self, paths: usize) {
         self.sentence_pool = paths.min(msime_engine::ordering::MAX_SENTENCE_POOL);
+    }
+
+    /// 限制两次推理之间保留的前缀数，不限制候选数。单次推理的临时空间另计。
+    #[cfg(feature = "sentence-prototype")]
+    pub fn with_prefix_limit(mut self, entries: usize) -> Self {
+        self.prefix_limit = entries.clamp(64, PREFIX_LIMIT);
+        self
+    }
+
+    /// 只针对按字平均的 lm_step 图。未知字惩罚仍在还原整句分数后执行一次。
+    #[cfg(feature = "sentence-prototype")]
+    pub fn with_edge_memo(mut self) -> Self {
+        self.edges = Some(Default::default());
+        self
     }
 
     fn empty_cache(&self) -> Result<Cache, ort::Error> {
@@ -204,15 +227,41 @@ impl OnnxScorer {
             .cache
             .take()
             .ok_or_else(|| ort::Error::new("no model cache"))?;
+        #[cfg(feature = "sentence-prototype")]
+        if let Some(edges) = &mut self.edges {
+            let mut step = step;
+            let Some(plan) = edges.gather(&mut step) else {
+                return self.run(cache, step);
+            };
+            let scores = if step.lengths.is_empty() {
+                if !step.nodes.is_empty() {
+                    return Err(ort::Error::new("missing new prefix edge"));
+                }
+                self.cache = Some(cache);
+                Vec::new()
+            } else {
+                self.run(cache, step)?
+            };
+            return self
+                .edges
+                .as_mut()
+                .unwrap()
+                .finish(plan, &scores)
+                .ok_or_else(|| ort::Error::new("invalid lm_step edge scores"));
+        }
         self.run(cache, step)
     }
 
     /// 让模型缓存装着 `context` 的末尾 `context_chars` 个字：已经是这段上文、缓存还在、前缀没攒过 [`PREFIX_LIMIT`] 时什么都不做，否则清空缓存重新编码。返回上文连同 `longest` 个字的候选放不放得进位置表，放不下时不动缓存。
     fn encode_context(&mut self, context: &str, longest: usize) -> Result<bool, ort::Error> {
         let tail = self.context_tail(context);
+        #[cfg(feature = "sentence-prototype")]
+        let limit = self.prefix_limit;
+        #[cfg(not(feature = "sentence-prototype"))]
+        let limit = PREFIX_LIMIT;
         let fresh = self.context.as_deref() != Some(tail.as_str())
             || self.cache.is_none()
-            || self.prefixes.len() > PREFIX_LIMIT;
+            || self.prefixes.len() > limit;
         if !fresh {
             return Ok(self.prefixes.context_len() + longest <= self.info.max_positions);
         }
@@ -224,6 +273,10 @@ impl OnnxScorer {
         self.cache = None;
         self.context = None;
         let step = self.prefixes.encode_context(&encoded);
+        #[cfg(feature = "sentence-prototype")]
+        if let Some(edges) = &mut self.edges {
+            edges.clear();
+        }
         let empty = self.empty_cache()?;
         self.run(empty, step)?;
         self.context = Some(tail);
@@ -231,6 +284,10 @@ impl OnnxScorer {
     }
 
     fn forget(&mut self) {
+        #[cfg(feature = "sentence-prototype")]
+        if let Some(edges) = &mut self.edges {
+            edges.clear();
+        }
         self.prefixes.clear();
         self.cache = None;
         self.context = None;
@@ -308,6 +365,10 @@ impl OnnxScorer {
 }
 
 impl CandidateScorer for OnnxScorer {
+    #[cfg(feature = "sentence-prototype")]
+    fn context_changed(&mut self, _: &str) {
+        self.forget();
+    }
     fn context_length(&self) -> usize {
         self.info.context_chars + CANDIDATE_ROOM
     }

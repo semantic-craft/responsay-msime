@@ -602,9 +602,7 @@ fn health_reports_pool_metrics_and_concurrent_pool_reload() {
     assert_eq!(after["pool_size"], 2);
     assert_eq!(after["requests_total"], 16);
     assert!(after["latency_p50_ms"].as_f64().unwrap() > 0.0);
-    assert!(
-        after["latency_p95_ms"].as_f64().unwrap() >= after["latency_p50_ms"].as_f64().unwrap()
-    );
+    assert!(after["latency_p95_ms"].as_f64().unwrap() >= after["latency_p50_ms"].as_f64().unwrap());
 }
 
 #[test]
@@ -621,13 +619,12 @@ fn real_lexicon_quality_and_latency() {
         println!("SKIP: 未提供真实词库；合成词库验收仍运行");
         return;
     };
-    let expected_mode = if cfg!(feature = "onnx-rerank")
-        && lexicon.join("rerank-model/lm_step.ort").is_file()
-    {
-        "onnx_large"
-    } else {
-        "engine_native"
-    };
+    let expected_mode =
+        if cfg!(feature = "onnx-rerank") && lexicon.join("rerank-model/lm_step.ort").is_file() {
+            "onnx_large"
+        } else {
+            "engine_native"
+        };
     let cases = [
         ("woyongmac", "我用Mac"),
         ("qingninlaibangwouanchang", "请您来帮我关窗"),
