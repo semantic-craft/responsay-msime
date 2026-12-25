@@ -1039,7 +1039,7 @@ impl<'a> SentenceDecoder<'a> {
         }
         // 同一词内的连续偏移有相关性。仍逐次消耗预算，多按键不能借此吞掉音节。
         let same_word_span = multiple || long_single_rime;
-        let cost = if same_word_span && !edit.extra {
+        let cost = if edit.count > 0 && same_word_span && !edit.extra {
             let delta = if edit.missing >= 2 {
                 SAME_WORD_GAP
             } else if edit.structural {
