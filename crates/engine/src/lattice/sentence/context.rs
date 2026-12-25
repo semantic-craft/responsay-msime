@@ -317,7 +317,14 @@ impl<'a> SentenceSession<'a> {
                 });
             }
         }
-        if let Some(pack) = &index.frost {
+        if let Some(table) = &index.colloc {
+            let texts: Vec<_> = job.choices.iter().map(|c| c.text.as_str()).collect();
+            let mut bonuses = vec![0.0f32; texts.len()];
+            table.bonus_series(&texts, &mut bonuses);
+            for (c, delta) in job.choices.iter_mut().zip(bonuses) {
+                c.bonus += delta;
+            }
+        } else if let Some(pack) = &index.frost {
             let texts: Vec<_> = job.choices.iter().map(|c| c.text.as_str()).collect();
             if has_paths && pack.pairs() && current() {
                 job.pairs = self.beam.final_pairs(pack, &texts);

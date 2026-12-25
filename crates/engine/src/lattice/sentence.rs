@@ -2,6 +2,7 @@
 //! 反向拼音树允许在命中词条之前连续改键，词边与跨词路径共同使用三次预算。
 mod advance;
 mod asset;
+mod colloc;
 mod context;
 mod frost;
 mod gaps;
@@ -117,6 +118,7 @@ pub struct SentenceIndex {
 
     retain: bool,
     lean: bool,
+    colloc: Option<colloc::Table>,
     frost: Option<frost::Frost>,
     phrases: Option<phrases::Table>,
     lex: image::Lexicon,
@@ -194,16 +196,25 @@ impl SentenceIndex {
             return false;
         }
         if self
-            .frost
+            .colloc
             .as_ref()
-            .is_some_and(|pack| pack.prefer_compact(&p.text, full))
+            .is_some_and(|table| table.prefer_compact(&p.text, full))
+            || self
+                .frost
+                .as_ref()
+                .is_some_and(|pack| pack.prefer_compact(&p.text, full))
         {
             return true;
         }
         let frost_diff = self
-            .frost
+            .colloc
             .as_ref()
-            .and_then(|pack| pack.grammar_delta(&p.text, full))
+            .and_then(|table| table.grammar_delta(&p.text, full))
+            .or_else(|| {
+                self.frost
+                    .as_ref()
+                    .and_then(|pack| pack.grammar_delta(&p.text, full))
+            })
             .unwrap_or(0.);
         let threshold = if p.edits == 0 && frost_diff < 0. {
             1.6
@@ -462,6 +473,7 @@ impl SentenceIndex {
             shorts: Default::default(),
             retain: false,
             lean: false,
+            colloc: None,
             frost: None,
             phrases: None,
             lex,
@@ -710,7 +722,9 @@ impl<'a> SentenceDecoder<'a> {
                 let after = self.index.lex.word(path.word).text;
                 let evidence =
                     TRIGRAM * self.index.trigram.trigram(before, previous, after).max(0.);
-                let link = if let Some(pack) = self
+                let link = if let Some(table) = self.index.colloc.as_ref().filter(|t| t.links) {
+                    2. * table.link(before, previous, after)
+                } else if let Some(pack) = self
                     .index
                     .frost
                     .as_ref()
@@ -742,7 +756,30 @@ impl<'a> SentenceDecoder<'a> {
                 {
                     continue;
                 }
-                if let Some(pack) = self.index.frost.as_ref().filter(|p| p.uses_grammar()) {
+                if let Some(table) = self.index.colloc.as_ref() {
+                    let next_id = path.word;
+                    let left_id = left.word;
+                    let reward = if first {
+                        self.memo.support(left_id, usize::MAX, next_id, || {
+                            table.support(
+                                self.index.lex.word(left_id).text,
+                                "",
+                                self.index.lex.word(next_id).text,
+                            )
+                        })
+                    } else {
+                        self.memo.support(prior, left_id, next_id, || {
+                            table.support(
+                                self.index.lex.word(prior).text,
+                                self.index.lex.word(left_id).text,
+                                self.index.lex.word(next_id).text,
+                            )
+                        })
+                    };
+                    if reward >= 0.75 {
+                        path.adjustment = path.adjustment.max(CENTER * reward);
+                    }
+                } else if let Some(pack) = self.index.frost.as_ref().filter(|p| p.uses_grammar()) {
                     let next_id = path.word;
                     let left_id = left.word;
                     let reward = if first {
