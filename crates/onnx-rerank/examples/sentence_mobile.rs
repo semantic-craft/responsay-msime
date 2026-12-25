@@ -5,10 +5,11 @@
 
 use msime_engine::sentence::{ContextWorker, FrostOptions, SentenceIndex, SentenceSession};
 use msime_engine::touch::KeyTouch;
-use msime_onnx_rerank::{slim::MappedScorer, OnnxScorer};
+use msime_onnx_rerank::slim::MappedScorer;
+#[cfg(feature = "runtime")]
+use msime_onnx_rerank::OnnxScorer;
 use std::{
     ffi::{c_char, CStr},
-    fs,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::Arc,
@@ -36,24 +37,42 @@ impl Mobile {
         let local = flags & 4 != 0;
         let phrases = flags & 8 != 0;
         let phrase_path = pack.join("sentence.local");
+        let colloc_path = pack.join("sentence.colloc");
         let idx_path = pack.join("sentence.idx");
-        let (index_opt, scorer, _warm_frost, _warm_phrase) = std::thread::scope(|scope| {
-            let frost_task = scope.spawn(|| SentenceIndex::prewarm_frost(pack));
-            let phrase_task = phrases.then(|| {
-                let p = phrase_path.as_path();
-                scope.spawn(move || SentenceIndex::prewarm_phrases(p))
+        let use_colloc = colloc_path.is_file() && !semantic && !local;
+        let (index_opt, scorer, _warm_colloc, _warm_frost, _warm_phrase) =
+            std::thread::scope(|scope| {
+                let colloc_task = use_colloc.then(|| {
+                    let p = colloc_path.as_path();
+                    scope.spawn(move || SentenceIndex::prewarm_collocations(p))
+                });
+                let frost_task =
+                    (!use_colloc).then(|| scope.spawn(|| SentenceIndex::prewarm_frost(pack)));
+                let phrase_task = phrases.then(|| {
+                    let p = phrase_path.as_path();
+                    scope.spawn(move || SentenceIndex::prewarm_phrases(p))
+                });
+                let idx_task = scope.spawn(|| SentenceIndex::mapped(lexicon, &idx_path));
+                let scorer = Self::model(model, compact);
+                let warm_c = colloc_task.and_then(|t| t.join().ok().flatten());
+                let warm_f = frost_task.and_then(|t| t.join().ok().flatten());
+                let warm_p = phrase_task.and_then(|t| t.join().ok().flatten());
+                (
+                    idx_task.join().ok().flatten(),
+                    scorer,
+                    warm_c,
+                    warm_f,
+                    warm_p,
+                )
             });
-            let idx_task = scope.spawn(|| SentenceIndex::mapped(lexicon, &idx_path));
-            let scorer = Self::model(model, compact);
-            let warm_f = frost_task.join().ok().flatten();
-            let warm_p = phrase_task.and_then(|t| t.join().ok().flatten());
-            (idx_task.join().ok().flatten(), scorer, warm_f, warm_p)
-        });
         let mut index = index_opt?
             .with_history()
             .with_compact_caches()
-            .with_structural_edits();
-        let mut active = u32::from(
+            .with_structural_edits()
+            .with_missing_letters();
+        let grammar_mounted = if use_colloc {
+            index.mount_collocations(&colloc_path, phrases).is_ok()
+        } else {
             index
                 .mount_frost(
                     pack,
@@ -66,8 +85,9 @@ impl Mobile {
                         ..Default::default()
                     },
                 )
-                .is_ok(),
-        );
+                .is_ok()
+        };
+        let mut active = u32::from(grammar_mounted);
         if local && active != 0 {
             active |= 32;
         }
@@ -75,7 +95,7 @@ impl Mobile {
             index = index.with_phrases(&phrase_path, true, true).ok()?;
             active |= 64;
         }
-        drop((_warm_frost, _warm_phrase));
+        drop((_warm_colloc, _warm_frost, _warm_phrase));
         if scorer.is_some() {
             index = index.with_neural_search().with_lookahead().with_streaming();
             if local || phrases {
@@ -120,17 +140,22 @@ impl Mobile {
             }
             return Some((Box::new(MappedScorer::open(path, 192).ok()?), 4));
         }
-        let scorer = OnnxScorer::load_file(
-            &path.join("lm_step.ort"),
-            &fs::read_to_string(path.join("model.json")).ok()?,
-            &fs::read_to_string(path.join("vocab.json")).ok()?,
-            1,
-            false,
-        )
-        .ok()?
-        .with_prefix_limit(192)
-        .with_edge_memo();
-        Some((Box::new(scorer), 2))
+        #[cfg(feature = "runtime")]
+        {
+            let scorer = OnnxScorer::load_file(
+                &path.join("lm_step.ort"),
+                &std::fs::read_to_string(path.join("model.json")).ok()?,
+                &std::fs::read_to_string(path.join("vocab.json")).ok()?,
+                1,
+                false,
+            )
+            .ok()?
+            .with_prefix_limit(192)
+            .with_edge_memo();
+            return Some((Box::new(scorer), 2));
+        }
+        #[cfg(not(feature = "runtime"))]
+        None
     }
 
     fn retire(&mut self) {

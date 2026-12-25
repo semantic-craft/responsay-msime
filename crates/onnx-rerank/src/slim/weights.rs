@@ -250,4 +250,14 @@ impl Model {
             .map(|i| u32::from_le_bytes(entries[i][4..].try_into().unwrap()))
             .unwrap_or(1)
     }
+
+    pub fn sample_chars(&self, limit: usize) -> Vec<char> {
+        let (entries, _) = self.map[self.ids.clone()].as_chunks::<8>();
+        entries
+            .iter()
+            .filter_map(|e| char::from_u32(u32::from_le_bytes(e[..4].try_into().unwrap())))
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .take(limit)
+            .collect()
+    }
 }

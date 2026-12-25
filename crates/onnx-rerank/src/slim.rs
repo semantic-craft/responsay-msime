@@ -5,8 +5,13 @@ mod linear;
 mod network;
 mod weights;
 
-use msime_engine::ordering::CandidateScorer;
-use std::{io, path::Path};
+use msime_engine::ordering::{CandidateScorer, SentenceScorer};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 const D: usize = 256;
 const LAYERS: usize = 6;
@@ -256,6 +261,8 @@ pub struct MappedScorer {
     pred_steps: Vec<u16>,
     pred_tokens: Vec<u32>,
     limit: usize,
+    within_keystroke_budget: bool,
+    sentence_pool_size: usize,
     pub diagnostics: bool,
     pub compact: bool,
     calls: usize,
@@ -302,6 +309,8 @@ impl MappedScorer {
             pred_steps: Vec::with_capacity(32),
             pred_tokens: Vec::with_capacity(32),
             limit,
+            within_keystroke_budget: false,
+            sentence_pool_size: msime_engine::ordering::SENTENCE_POOL,
             diagnostics: false,
             compact: limit < MAX_NODES,
             calls: 0,
@@ -311,6 +320,82 @@ impl MappedScorer {
             max_tokens: 0,
             max_nodes: 0,
         })
+    }
+
+    pub fn context_tail(&self, context: &str) -> String {
+        let mut tail: Vec<char> = context.chars().rev().take(CONTEXT).collect();
+        tail.reverse();
+        tail.into_iter().collect()
+    }
+
+    pub fn prime_context(&mut self, context: &str) {
+        self.history_buf.clear();
+        self.history_buf.push(2);
+        self.history_buf.extend(
+            context
+                .chars()
+                .rev()
+                .take(CONTEXT)
+                .map(|c| self.model.id(c)),
+        );
+        self.history_buf[1..].reverse();
+        if self.context == self.history_buf && !self.prefixes.is_empty() {
+            return;
+        }
+        self.prefixes.encode_context(&self.history_buf);
+        let ctx_len = self.prefixes.context;
+        self.resets += 1;
+        self.network.reset();
+        self.network.extend_slim(
+            &self.model,
+            &self.prefixes.tokens[..ctx_len],
+            &self.prefixes.positions[..ctx_len],
+            &self.prefixes.vis[..ctx_len],
+            ctx_len,
+        );
+        self.context.clear();
+        self.context.extend_from_slice(&self.history_buf);
+        self.sums.fill(0.);
+    }
+
+    pub fn calibrate(&mut self) -> f64 {
+        let ids = self.model.sample_chars(64);
+        if ids.len() < 64 {
+            return f64::INFINITY;
+        }
+        let context: String = ids[..32].iter().collect();
+        let mut times = Vec::with_capacity(3);
+        for run in 0..4 {
+            let page: Vec<String> = (0..9)
+                .map(|c| {
+                    let head = ids[32 + run];
+                    let rest = (0..5).map(|t| ids[36 + (c * 3 + t + run * 7) % 28]);
+                    std::iter::once(head).chain(rest).collect()
+                })
+                .collect();
+            let texts: Vec<&str> = page.iter().map(String::as_str).collect();
+            let _ = self.log_probabilities(&context, &texts[..1]);
+            let started = std::time::Instant::now();
+            let scored = self.log_probabilities(&context, &texts);
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            if scored.len() != texts.len() {
+                return f64::INFINITY;
+            }
+            if run > 0 {
+                times.push(elapsed);
+            }
+            self.forget();
+        }
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+
+    pub fn accept_calibration(&mut self, measured_ms: f64, budget_ms: f64) {
+        self.within_keystroke_budget = measured_ms <= budget_ms;
+    }
+
+    pub fn set_sentence_pool(&mut self, pool: usize) {
+        self.sentence_pool_size = pool;
     }
 
     fn forget(&mut self) {
@@ -519,7 +604,10 @@ impl CandidateScorer for MappedScorer {
         self.forget();
     }
     fn context_length(&self) -> usize {
-        CONTEXT + 32
+        CONTEXT + 16
+    }
+    fn scores_prediction_pool_within_keystroke_budget(&self) -> bool {
+        self.within_keystroke_budget
     }
     fn static_evidence_weight(&self) -> f64 {
         0.3
@@ -528,9 +616,12 @@ impl CandidateScorer for MappedScorer {
         true
     }
     fn sentence_pool(&self) -> usize {
-        msime_engine::ordering::SENTENCE_POOL
+        self.sentence_pool_size
     }
     fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+        if candidates.is_empty() || candidates.iter().any(|c| c.is_empty()) {
+            return Vec::new();
+        }
         self.score(context, candidates).unwrap_or_else(|| {
             self.rejected += 1;
             self.forget();
@@ -539,9 +630,157 @@ impl CandidateScorer for MappedScorer {
     }
 }
 
+const SCORE_MEMO_LIMIT: usize = 8192;
+
+#[derive(Default)]
+struct ScoreMemo {
+    context: String,
+    by_text: HashMap<String, f32>,
+}
+
+fn lock_unpoisoned<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn memoized_mapped(
+    scorer: &Mutex<MappedScorer>,
+    memo: &Mutex<ScoreMemo>,
+    context: &str,
+    candidates: &[&str],
+) -> Vec<f32> {
+    if candidates.is_empty() || candidates.iter().any(|c| c.is_empty()) {
+        return Vec::new();
+    }
+    let mut memo = lock_unpoisoned(memo);
+    let mut scorer = lock_unpoisoned(scorer);
+    let tail = scorer.context_tail(context);
+    if memo.context != tail || memo.by_text.len() > SCORE_MEMO_LIMIT {
+        memo.context = tail;
+        memo.by_text.clear();
+    }
+    let missing: Vec<&str> = {
+        let mut seen = HashSet::new();
+        candidates
+            .iter()
+            .copied()
+            .filter(|text| !memo.by_text.contains_key(*text) && seen.insert(*text))
+            .collect()
+    };
+    if !missing.is_empty() {
+        let scores = scorer.log_probabilities(context, &missing);
+        if scores.len() != missing.len() {
+            return Vec::new();
+        }
+        for (text, score) in missing.into_iter().zip(scores) {
+            memo.by_text.insert(text.to_owned(), score);
+        }
+    }
+    candidates.iter().map(|text| memo.by_text[*text]).collect()
+}
+
+struct SharedMappedSentenceScorer {
+    scorer: Arc<Mutex<MappedScorer>>,
+    memo: Arc<Mutex<ScoreMemo>>,
+}
+
+impl SentenceScorer for SharedMappedSentenceScorer {
+    fn log_probabilities(&self, context: &str, candidates: &[&str]) -> Vec<f32> {
+        memoized_mapped(&self.scorer, &self.memo, context, candidates)
+    }
+}
+
+fn spawn_mapped_primer(
+    scorer: Arc<Mutex<MappedScorer>>,
+) -> Option<std::sync::mpsc::Sender<String>> {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("msime-mapped-context".into())
+        .spawn(move || {
+            while let Ok(mut context) = receiver.recv() {
+                while let Ok(newer) = receiver.try_recv() {
+                    context = newer;
+                }
+                lock_unpoisoned(&scorer).prime_context(&context);
+            }
+        })
+        .ok()?;
+    Some(sender)
+}
+
+/// 纯 Rust + 只读 mmap 的会话共享打分器，替代 `SharedOnnxScorer`，完全不依赖 ONNX Runtime。
+pub struct SharedMappedScorer {
+    scorer: Arc<Mutex<MappedScorer>>,
+    memo: Arc<Mutex<ScoreMemo>>,
+    sentence: Arc<dyn SentenceScorer>,
+    primer: Option<std::sync::mpsc::Sender<String>>,
+}
+
+impl SharedMappedScorer {
+    pub fn new(scorer: Arc<Mutex<MappedScorer>>) -> Self {
+        let memo = Arc::new(Mutex::new(ScoreMemo::default()));
+        Self {
+            sentence: Arc::new(SharedMappedSentenceScorer {
+                scorer: Arc::clone(&scorer),
+                memo: Arc::clone(&memo),
+            }),
+            scorer,
+            memo,
+            primer: None,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MappedScorer> {
+        lock_unpoisoned(&self.scorer)
+    }
+}
+
+impl CandidateScorer for SharedMappedScorer {
+    fn context_length(&self) -> usize {
+        self.lock().context_length()
+    }
+
+    fn scores_prediction_pool_within_keystroke_budget(&self) -> bool {
+        self.lock().scores_prediction_pool_within_keystroke_budget()
+    }
+
+    fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+        memoized_mapped(&self.scorer, &self.memo, context, candidates)
+    }
+
+    fn sentence_pool(&self) -> usize {
+        self.lock().sentence_pool()
+    }
+
+    fn static_evidence_weight(&self) -> f64 {
+        self.lock().static_evidence_weight()
+    }
+
+    fn supersedes_settled_rerank(&self) -> bool {
+        self.lock().supersedes_settled_rerank()
+    }
+
+    fn sentence_scorer(&self) -> Option<Arc<dyn SentenceScorer>> {
+        Some(Arc::clone(&self.sentence))
+    }
+
+    fn context_changed(&mut self, context: &str) {
+        if self.primer.is_none() {
+            self.primer = spawn_mapped_primer(Arc::clone(&self.scorer));
+        }
+        let sent = self
+            .primer
+            .as_ref()
+            .is_some_and(|primer| primer.send(context.to_owned()).is_ok());
+        if !sent {
+            self.primer = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "runtime")]
     use crate::OnnxScorer;
     use std::{env, fs, path::PathBuf};
 
@@ -591,6 +830,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要本机 MODEL 和 MAPPED_WEIGHTS"]
+    #[cfg(feature = "runtime")]
     fn matches_export_across_shared_prefixes_and_context_reset() {
         let model = PathBuf::from(env::var_os("MODEL").unwrap());
         let packed = PathBuf::from(env::var_os("MAPPED_WEIGHTS").unwrap());
@@ -710,7 +950,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要本机 LEX、FROST_DIR 和 MAPPED_WEIGHTS"]
-    #[cfg(feature = "sentence-prototype")]
+    #[cfg(feature = "mapped")]
     fn contextual_homophone_pairs_disambiguate_with_mapped_scorer() {
         use msime_engine::sentence::{ContextWorker, FrostOptions, SentenceIndex, SentenceSession};
         use std::sync::Arc;
@@ -718,9 +958,10 @@ mod tests {
         let lex = PathBuf::from(env::var_os("LEX").unwrap());
         let frost = PathBuf::from(env::var_os("FROST_DIR").unwrap());
         let packed = PathBuf::from(env::var_os("MAPPED_WEIGHTS").unwrap());
-        let scorer = MappedScorer::open_with_storage(&packed, 192, true).unwrap();
-        let index = Arc::new(
-            SentenceIndex::mapped(&lex, &frost.join("sentence.idx"))
+        let run_suite = |use_colloc: bool| {
+            let mut scorer = MappedScorer::open_with_storage(&packed, 192, true).unwrap();
+            scorer.compact = true;
+            let mut base = SentenceIndex::mapped(&lex, &frost.join("sentence.idx"))
                 .unwrap()
                 .with_history()
                 .with_compact_caches()
@@ -730,7 +971,13 @@ mod tests {
                 .with_lookahead()
                 .with_streaming()
                 .with_path_forecast()
-                .with_frost(
+                .with_phrases(&frost.join("sentence.local"), true, true)
+                .unwrap();
+            base = if use_colloc {
+                base.with_collocations(&frost.join("sentence.colloc"), true)
+                    .unwrap()
+            } else {
+                base.with_frost(
                     &frost,
                     FrostOptions {
                         wanxiang: true,
@@ -741,47 +988,53 @@ mod tests {
                     },
                 )
                 .unwrap()
-                .with_phrases(&frost.join("sentence.local"), true, true)
-                .unwrap(),
-        );
-        let worker = ContextWorker::incremental(Box::new(scorer), index.clone()).unwrap();
-        let mut session = SentenceSession::shared(index, Some(&worker)).unwrap();
-        for (raw, expected) in [
-            ("jintianhenleiwoxianqushuiyihuier", "睡"),
-            ("jintianwanshangshuilaijiewo", "谁"),
-            ("woxiangwenniyigewenti", "问"),
-            ("taqingqingwenletadeetou", "吻"),
-            ("zhebenshuyijingchubanle", "出版"),
-            ("mafanbahuiyijiyaofageiwo", "纪要"),
-            ("jiyaobaozhengzhiliangyouyaotigaosudu", "既要"),
-            ("wohaizaibangongshijiaban", "在"),
-            ("womenmingtianzailaiyici", "再"),
-            ("womeitiandouzaishiyongzhegeshurufa", "使用"),
-        ] {
-            worker.reset(&mut session);
-            for b in raw.bytes() {
+            };
+            let index = Arc::new(base);
+            let worker = ContextWorker::incremental(Box::new(scorer), index.clone()).unwrap();
+            let mut session = SentenceSession::shared(index, Some(&worker)).unwrap();
+            for (raw, expected) in [
+                ("jintianhenleiwoxianqushuiyihuier", "睡"),
+                ("jintianwanshangshuilaijiewo", "谁"),
+                ("woxiangwenniyigewenti", "问"),
+                ("taqingqingwenletadeetou", "吻"),
+                ("zhebenshuyijingchubanle", "出版"),
+                ("mafanbahuiyijiyaofageiwo", "纪要"),
+                ("jiyaobaozhengzhiliangyouyaotigaosudu", "既要"),
+                ("wohaizaibangongshijiaban", "在"),
+                ("womenmingtianzailaiyici", "再"),
+                ("womeitiandouzaishiyongzhegeshurufa", "使用"),
+            ] {
+                worker.reset(&mut session);
+                for b in raw.bytes() {
+                    let _ = worker.poll(&mut session);
+                    assert!(session.push(b, None));
+                    let _ = worker.submit(&mut session);
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
                 let _ = worker.poll(&mut session);
-                assert!(session.push(b, None));
-                let _ = worker.submit(&mut session);
-                std::thread::sleep(std::time::Duration::from_millis(12));
+                let best = session.best().unwrap();
+                assert_eq!(best.edits, 0, "colloc={use_colloc} {raw}");
+                assert!(
+                    best.text.contains(expected),
+                    "colloc={use_colloc} {raw} -> {} (expected {expected})",
+                    best.text
+                );
             }
-            let _ = worker.poll(&mut session);
-            let best = session.best().unwrap();
-            assert_eq!(best.edits, 0, "{raw}");
-            assert!(
-                best.text.contains(expected),
-                "{raw} -> {} (expected {expected})",
-                best.text
-            );
+            worker.reset(&mut session);
+            for b in b"zaicencendeyujilichuanxing" {
+                assert!(session.push(*b, None));
+            }
+            let cencen = session.best().unwrap();
+            assert_eq!(cencen.edits, 0);
+            assert_eq!(cencen.pinyin, "zai'cen'cen'de'yu'ji'li'chuan'xing");
+            worker.shutdown().unwrap();
+        };
+        if frost.join("sentence.colloc").is_file() {
+            run_suite(true);
         }
-        worker.reset(&mut session);
-        for b in b"zaicencendeyujilichuanxing" {
-            assert!(session.push(*b, None));
+        if frost.join("rime-frost.lokeypack").is_file() {
+            run_suite(false);
         }
-        let cencen = session.best().unwrap();
-        assert_eq!(cencen.edits, 0);
-        assert_eq!(cencen.pinyin, "zai'cen'cen'de'yu'ji'li'chuan'xing");
-        worker.shutdown().unwrap();
     }
 
     #[test]
