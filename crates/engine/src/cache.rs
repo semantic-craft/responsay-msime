@@ -75,6 +75,12 @@ impl<K: Hash + Eq, V: Clone> FifoCache<K, V> {
         (slot, previous)
     }
 
+    /// 显式移动到插入队尾，等价于先移除再插回同一项。
+    /// 普通读取和覆盖写仍然不影响先后顺序。
+    pub(crate) fn requeue(&mut self, key: &K) {
+        self.entries.promote(key);
+    }
+
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.entries.pop(key)
     }
@@ -118,6 +124,30 @@ mod tests {
         assert!(!cache.contains(&"a"));
         assert_eq!(cache.get(&"b"), Some(2));
         assert_eq!(cache.get(&"c"), Some(4));
+    }
+
+    #[test]
+    fn requeue_matches_remove_and_insert_without_reallocating() {
+        use crate::ime::personal_rerank::allocations::count;
+        let mut original = FifoCache::new(4);
+        let mut reused = FifoCache::new(4);
+        for n in 0..4 {
+            original.insert(n, n);
+            reused.insert(n, n);
+        }
+        for n in [0, 2, 0, 1, 8] {
+            if let Some(v) = original.remove(&n) {
+                original.insert(n, v);
+            }
+            assert_eq!(count(|| reused.requeue(&n)).1, 0);
+        }
+        for n in 4..9 {
+            original.insert(n, n);
+            reused.insert(n, n);
+            for k in 0..=n {
+                assert_eq!(original.get_ref(&k), reused.get_ref(&k));
+            }
+        }
     }
 
     #[test]

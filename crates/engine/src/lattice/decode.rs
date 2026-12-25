@@ -200,6 +200,19 @@ impl SentenceNgramTables {
         }
     }
 
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn from_shared(
+        bigram: Arc<NgramTable>,
+        trigram: Arc<NgramTable>,
+        offensive: OffensiveWords,
+    ) -> Self {
+        Self {
+            bigram: Some(bigram),
+            trigram: Some(trigram),
+            offensive,
+        }
+    }
+
     /// 换成活动词典自己的粗俗词表（`PinyinDatabase::offensive_words`）；不调用时用内嵌表。
     pub(crate) fn set_offensive_words(&mut self, offensive: OffensiveWords) {
         self.offensive = offensive;

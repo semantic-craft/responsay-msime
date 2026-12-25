@@ -51,6 +51,54 @@ impl PrefixCache {
         self.context
     }
 
+    /// 仅用于有独立 KV 缓存的映射模型。先保留本次必需的前缀，再从新到旧
+    /// 保留完整分支，直到达到回收目标。返回从新下标到旧下标的单调映射。父节点必须
+    /// 一起保留，否则注意力掩码和累计分会对应两条不同的路径。
+    #[cfg(all(test, feature = "sentence-prototype"))]
+    pub(crate) fn compact(&mut self, bodies: &[Vec<u32>], target: usize) -> Vec<usize> {
+        let mut live = vec![false; self.len()];
+        live[..self.context].fill(true);
+        let mut retained_count = self.context;
+        let mut keep = |p: &[u32]| {
+            let mut added = 0;
+            for end in (1..=p.len()).rev() {
+                if let Some(&idx) = self.index.get(&p[..end]) {
+                    if live[idx] {
+                        break;
+                    }
+                    live[idx] = true;
+                    added += 1;
+                }
+            }
+            added
+        };
+        for body in bodies {
+            retained_count += keep(&body[..body.len().saturating_sub(1)]);
+        }
+        for p in self.prefixes.iter().rev() {
+            if retained_count >= target {
+                break;
+            }
+            retained_count += keep(p);
+        }
+        let mut old = self.context;
+        let mut retained = Vec::with_capacity(retained_count);
+        retained.extend(0..self.context);
+        self.prefixes.retain(|p| {
+            let idx = old;
+            old += 1;
+            if live[idx] {
+                *self.index.get_mut(p).unwrap() = retained.len();
+                retained.push(idx);
+                true
+            } else {
+                self.index.remove(p);
+                false
+            }
+        });
+        retained
+    }
+
     /// 编码一段新的上文：清空缓存，返回把 `context`（以 BOS 开头的字编号）作为一条链跑进空缓存的输入。图要求至少一个候选，这里放一个占位候选，它的分数不用。
     pub fn encode_context(&mut self, context: &[u32]) -> StepInputs {
         assert!(!context.is_empty(), "the context starts with BOS");
@@ -78,17 +126,42 @@ impl PrefixCache {
     ///
     /// 返回的输入要在 [`PrefixCache::encode_context`] 之后、且图确实把这次的节点追加进了缓存时才成立；图运行失败时调用方应当 [`PrefixCache::clear`]。
     pub fn keystroke(&mut self, bodies: &[Vec<u32>]) -> StepInputs {
+        self.bounded_keystroke::<false>(bodies, usize::MAX).unwrap()
+    }
+
+    /// 内存受限的模型在分配可见性矩阵前检查总节点数。超限时不留下半批节点。
+    pub(crate) fn bounded_keystroke<const LAST_ONLY: bool>(
+        &mut self,
+        bodies: &[Vec<u32>],
+        limit: usize,
+    ) -> Option<StepInputs> {
         assert!(self.context > 0, "encode the context first");
         assert!(bodies.iter().all(|b| !b.is_empty()), "empty candidate");
         let before = self.prefixes.len();
         for body in bodies {
-            for t in 1..body.len() {
-                if !self.index.contains_key(&body[..t]) {
-                    let prefix = body[..t].to_vec();
-                    self.index
-                        .insert(prefix.clone(), self.context + self.prefixes.len());
-                    self.prefixes.push(prefix);
+            // 缓存保留祖先。整句候选通常只变末字，反向找到第一个
+            // 命中点即可，不必为前面的每个字再散列一次完整前缀。
+            let common = (1..body.len())
+                .rev()
+                .find(|&t| self.index.contains_key(&body[..t]))
+                .unwrap_or(0);
+            for t in common + 1..body.len() {
+                if self.len() >= limit {
+                    if LAST_ONLY {
+                        // 尚未运行网络，撤回本批暂记的前缀。映射模型可以先压缩旧行，
+                        // 再重试整批；不触碰已经算好的上文、KV 和累计分。
+                        for p in self.prefixes.drain(before..) {
+                            self.index.remove(&p);
+                        }
+                    } else {
+                        self.clear();
+                    }
+                    return None;
                 }
+                let prefix = body[..t].to_vec();
+                self.index
+                    .insert(prefix.clone(), self.context + self.prefixes.len());
+                self.prefixes.push(prefix);
             }
         }
         let fresh = &self.prefixes[before..];
@@ -102,20 +175,27 @@ impl PrefixCache {
                     .map(|q| q.len() <= p.len() && p[..q.len()] == q[..]),
             );
         }
-        let width = bodies.iter().map(Vec::len).max().unwrap_or(0);
+        let width = if LAST_ONLY {
+            1
+        } else {
+            bodies.iter().map(Vec::len).max().unwrap_or(0)
+        };
         let mut candidates = vec![0; bodies.len() * width];
         let mut steps = vec![0; bodies.len() * width];
         for (i, body) in bodies.iter().enumerate() {
-            for (t, &c) in body.iter().enumerate() {
-                candidates[i * width + t] = i64::from(c);
-                steps[i * width + t] = if t == 0 {
+            // 映射版已为所有前缀累加字分，只需最后一条边。
+            let first = if LAST_ONLY { body.len() - 1 } else { 0 };
+            for (t, &c) in body.iter().enumerate().skip(first) {
+                let slot = i * width + t - first;
+                candidates[slot] = i64::from(c);
+                steps[slot] = if t == 0 {
                     (self.context - 1) as i64
                 } else {
                     self.index[&body[..t]] as i64
                 };
             }
         }
-        StepInputs {
+        Some(StepInputs {
             nodes: fresh.iter().map(|p| i64::from(p[p.len() - 1])).collect(),
             positions: fresh
                 .iter()
@@ -125,9 +205,12 @@ impl PrefixCache {
             seen,
             candidates,
             steps,
-            lengths: bodies.iter().map(|b| b.len() as i64).collect(),
+            lengths: bodies
+                .iter()
+                .map(|b| if LAST_ONLY { 1 } else { b.len() as i64 })
+                .collect(),
             width,
-        }
+        })
     }
 
     /// 丢掉一切，下一次按键要先重新编码上文。
@@ -139,6 +222,73 @@ impl PrefixCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sentence-prototype")]
+    #[test]
+    fn compaction_keeps_ancestors_and_remaps_only_the_live_paths() {
+        let mut cache = PrefixCache::default();
+        cache.encode_context(&[2, 11]);
+        cache.keystroke(&[
+            vec![3, 4, 5, 6],
+            vec![7, 8, 9, 10],
+            vec![3, 4, 12, 13],
+            vec![14, 15, 16],
+        ]);
+        let remap = cache.compact(&[vec![3, 4, 12, 17]], 6);
+        assert_eq!(remap, [0, 1, 2, 3, 8, 9, 10]);
+        let step = cache.keystroke(&[vec![3, 4, 12, 6], vec![3, 4, 5, 18], vec![14, 15, 19]]);
+        assert_eq!(step.nodes, [5]);
+        assert_eq!(
+            step.visible,
+            [true, true, true, true, false, false, false, true]
+        );
+        assert_eq!(step.steps, [1, 2, 3, 4, 1, 2, 3, 7, 1, 5, 6, 0]);
+        assert_eq!(cache.compact(&[], 0), [0, 1]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.keystroke(&[vec![3, 4]]).nodes, [3]);
+    }
+
+    #[cfg(feature = "sentence-prototype")]
+    #[test]
+    fn mapped_prefix_overflow_rolls_back_only_unscored_nodes() {
+        let mut cache = PrefixCache::default();
+        cache.encode_context(&[2, 11]);
+        cache.keystroke(&[vec![5, 6, 7], vec![12, 13]]);
+        // 两个新分支共享父节点。第二个触顶时，第一个也不能污染下批。
+        let batch = [vec![5, 6, 8, 9], vec![5, 6, 8, 10, 11]];
+        assert!(cache.bounded_keystroke::<true>(&batch, 6).is_none());
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.compact(&batch, 2), [0, 1, 2, 3]);
+        let retry = cache.bounded_keystroke::<true>(&batch, 6).unwrap();
+        assert_eq!(retry.nodes, [8, 10]);
+        assert_eq!(retry.steps, [4, 5]);
+        assert_eq!(retry.seen, 6);
+        let repeated = cache.bounded_keystroke::<true>(&batch, 6).unwrap();
+        assert!(repeated.nodes.is_empty());
+        assert_eq!(repeated.steps, retry.steps);
+    }
+
+    #[test]
+    fn prefix_limit_drops_the_entire_batch_before_expansion() {
+        let mut cache = PrefixCache::default();
+        cache.encode_context(&[2]);
+        let full = cache
+            .bounded_keystroke::<false>(&[vec![9, 7, 8], vec![9, 7, 6]], 3)
+            .unwrap();
+        assert_eq!(full.seen, 3);
+        assert!(cache
+            .bounded_keystroke::<false>(&[vec![9, 6, 7]], 3)
+            .is_none());
+        assert!(cache.is_empty());
+        cache.encode_context(&[2]);
+        assert_eq!(
+            cache
+                .bounded_keystroke::<false>(&[vec![9, 7, 8]], 3)
+                .unwrap()
+                .nodes,
+            [9, 7]
+        );
+    }
 
     #[test]
     fn the_context_is_a_chain() {

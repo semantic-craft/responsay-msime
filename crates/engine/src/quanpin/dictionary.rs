@@ -317,6 +317,8 @@ pub struct QuanpinDictionary {
     /// 九键直通路径复用的音节与跨度哈希缓冲，避免每条切分重复申请容器。
     nine_key_segments: Vec<String>,
     fast_span_hashes: Vec<u64>,
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    compact_sentence: bool,
     rerankers: Vec<NeuralReranker>,
     /// 拼整句时给前缀打分的模型（`QueryRequest::sentence_scorer`），见 `lattice::decode::BeamModel`。换了就清掉整句缓存。
     sentence_scorer: crate::ordering::SentenceScorerHandle,
@@ -437,6 +439,8 @@ impl QuanpinDictionary {
             fast_span_cache: None,
             nine_key_segments: Vec::new(),
             fast_span_hashes: Vec::new(),
+            #[cfg(any(test, feature = "sentence-prototype"))]
+            compact_sentence: false,
             rerankers: Vec::new(),
             sentence_scorer: Default::default(),
             beam_model_memo: RefCell::default(),
@@ -561,6 +565,102 @@ impl QuanpinDictionary {
         self.fast_bigram = Some(FastBigramCache::default());
         self.fast_beam_prefixes = Some(FastBeamPrefixCache::default());
         self.fast_span_cache = Some(FifoCache::new(1024));
+        #[cfg(any(test, feature = "sentence-prototype"))]
+        {
+            self.compact_sentence = false;
+        }
+    }
+
+    /// 全拼整句会话直接复用已校验的共享只读映射与二/三元表，省去文件打开、锁探查、英文词表及无用纠错/模糊缓存分配。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn from_sentence_shared(
+        paths: &RuntimePaths,
+        store: Arc<crate::dictionary::pinyin_mmap::MmapPinyinStore>,
+        bigram: Arc<crate::lattice::ngram::NgramTable>,
+        trigram: Arc<crate::lattice::ngram::NgramTable>,
+        lean: bool,
+    ) -> Self {
+        let database = PinyinDatabase::from_shared_mmap(store);
+        let sentence_tables =
+            SentenceNgramTables::from_shared(bigram, trigram, database.offensive_words());
+        let journal = std::path::PathBuf::new();
+        let personal = PersonalNgramStore::for_journal(&journal);
+        let personal_version = personal.version();
+        let typo_profile = PersonalTypoProfile::shared(&journal);
+        let typo_generation = typo_profile.generation();
+        let mut dictionary = Self {
+            database,
+            read_only: true,
+            paths: paths.clone(),
+            extra_english_mmap: None,
+            sentence_tables,
+            typo_profile,
+            typo_generation,
+            personal,
+            personal_version,
+            personal_scored_keys: HashSet::new(),
+            cache: FifoCache::new(if lean { 16 } else { 64 }),
+            series_cache: FifoCache::new(if lean { 4 } else { 16 }),
+            segmentation_cache: FifoCache::new(if lean { 32 } else { 64 }),
+            resolution_cache: FifoCache::new(64),
+            fuzzy_cache: FifoCache::new(1),
+            typo_span_cache: FifoCache::new(1),
+            typo_edit_cache: EditWindowCache::new(1),
+            lattice_span_cache: FifoCache::new(if lean { 32 } else { 256 }),
+            segment_row_cache: FifoCache::new(if lean { 128 } else { 256 }),
+            longer_row_cache: FifoCache::new(8),
+            fuzzy_row_cache: FifoCache::new(1),
+            row_cache_version: None,
+            row_cache_batch: None,
+            bigram_memo: RefCell::default(),
+            sentence_decode_cache: FifoCache::new(if lean { 32 } else { 128 }),
+            beam_prefixes: BeamPrefixCache::default(),
+            fast_bigram: Some(FastBigramCache::with_slots(4096)),
+            fast_beam_prefixes: Some(FastBeamPrefixCache::with_capacity(8)),
+            fast_span_cache: Some(FifoCache::new(if lean { 160 } else { 512 })),
+            nine_key_segments: Vec::new(),
+            fast_span_hashes: Vec::new(),
+            compact_sentence: lean,
+            rerankers: Vec::new(),
+            sentence_scorer: Default::default(),
+            beam_model_memo: RefCell::default(),
+            beam_model_owner: None,
+            beam_model_segments: Vec::new(),
+            collocation_db: None,
+            sentence_alternatives: false,
+            sentence_pool: 0,
+            sentence_association: SentenceAssociationOptions::default(),
+            english_mixed_candidates: false,
+            english_dictionary: None,
+            first_page_rows: FirstPageRows::default(),
+            rescoring_context: String::new(),
+            pinyin_segmentation: String::new(),
+            alternative_segmentations: Vec::new(),
+            current_autocorrect_types: 0,
+            key_touches: Vec::new(),
+            touch_input: String::new(),
+            key_geometry: None,
+            touch_tuning: TouchTuning::default(),
+            lead_allowed: false,
+            overlay: SharedUserOverlay::default(),
+            cache_generation: 0,
+        };
+        dictionary.reset_cache_if_database_changed();
+        dictionary
+    }
+
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn trim_sentence_caches(&mut self) {
+        if !self.compact_sentence {
+            return;
+        }
+        self.series_cache.clear();
+        self.sentence_decode_cache.clear();
+        self.clear_beam_prefixes();
+        if let Some(prefixes) = &mut self.fast_beam_prefixes {
+            prefixes.clear();
+        }
+        *self.bigram_memo.borrow_mut() = BigramMemo::default();
     }
 
     /// 九键只读直通路径查询的回调条目：词典原始行只借用缓存，整句行移交所有权。
@@ -649,7 +749,7 @@ impl QuanpinDictionary {
                 && (self.collocation_db.is_none()
                     || self.sentence_association.collocation_weight == 0.0)
             {
-                self.merge_nine_key_sentences_fast(&mut sentence_rows, full_key, &segments);
+                self.merge_nine_key_sentences_fast(&mut sentence_rows, full_key, &segments, None);
             } else {
                 self.merge_sentences_with_mode(
                     &mut sentence_rows,
@@ -683,12 +783,40 @@ impl QuanpinDictionary {
 
     /// 实验会话复用按音节查词的缓存和只读词图。此处只接收已解出的完整全拼。
     #[cfg(any(test, feature = "sentence-prototype"))]
-    pub(crate) fn sentence_alternatives_for(&mut self, reading: &str) -> Vec<WordItem> {
-        let segments: Vec<_> = reading.split('\'').map(String::from).collect();
+    pub(crate) fn set_compact_sentence(&mut self, enabled: bool) {
+        if self.compact_sentence == enabled {
+            return;
+        }
+        self.compact_sentence = enabled;
+        self.series_cache.clear();
+        self.sentence_decode_cache.clear();
+        self.clear_beam_prefixes();
+    }
+
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn sentence_alternatives_for(
+        &mut self,
+        reading: &str,
+        limit: Option<usize>,
+    ) -> Vec<WordItem> {
+        let mut segments = std::mem::take(&mut self.nine_key_segments);
+        let count = reading.split('\'').count();
+        let mut iter = reading.split('\'');
+        for slot in segments.iter_mut().take(count) {
+            if let Some(part) = iter.next() {
+                slot.clear();
+                slot.push_str(part);
+            }
+        }
+        for part in iter {
+            segments.push(String::from(part));
+        }
+        segments.truncate(count);
         let mut rows = Vec::new();
         if self.fast_span_cache.is_some() && has_only_complete_pinyin_segments(&segments) {
-            self.merge_nine_key_sentences_fast(&mut rows, reading, &segments);
+            self.merge_nine_key_sentences_fast(&mut rows, reading, &segments, limit);
         }
+        self.nine_key_segments = segments;
         rows
     }
 
@@ -698,6 +826,7 @@ impl QuanpinDictionary {
         result: &mut Vec<WordItem>,
         typed: &str,
         segments: &[String],
+        limit: Option<usize>,
     ) {
         if cancellation::stage1() || cancellation::cancelled() {
             return;
@@ -709,6 +838,20 @@ impl QuanpinDictionary {
         let model = personal.model();
         let mut options = self.sentence_tables.options(self.sentence_alternatives);
         options.nbest = options.nbest.max(self.sentence_pool);
+        // 只限制实验全拼的同音展开。配置切换时已清空整句、词边及前缀缓存。
+        // 主解码的三错预算、六个不同前驱和最终备选条数均不变。
+        #[cfg(any(test, feature = "sentence-prototype"))]
+        if self.compact_sentence {
+            options.beam = options.beam.min(16);
+            options.span_limit = options.span_limit.min(12);
+            options.max_phrase_syllables = options.max_phrase_syllables.min(6);
+        }
+        // emit 另行限制要复制成字符串的行数，不能把未投影的缓存路径删掉。
+        if let Some(limit) = limit {
+            if options.emit == 0 {
+                options.emit = limit;
+            }
+        }
         options.include_lattice_best = true;
         options.include_collocation_best = false;
         options.show_next_on_duplicate = self.sentence_association.show_next_on_duplicate;
@@ -3527,9 +3670,7 @@ fn warm_lattice_span_cache(
     }
     if cache.len().saturating_add(total_uncached) > cache.capacity() {
         for hash in hits {
-            if let Some(cached) = cache.remove(&hash) {
-                cache.insert(hash, cached);
-            }
+            cache.requeue(&hash);
         }
     }
     if !uncached_complete.is_empty() {
@@ -3725,9 +3866,13 @@ fn warm_fast_span_cache(
         if cancellation::cancelled() {
             break;
         }
+        // 同一起点从短到长只多一个音节。桶键复用上一段的状态，
+        // 命中仍逐音节核对完整拼写和条数上限。
+        use crate::lattice::ngram::{fnv1a_mix, fnv1a_separate, fnv1a_words};
+        let mut hash = fnv1a_words(&[]) ^ span_limit as u64;
         for end in start + 1..=syllables.len().min(start + max_len) {
             let span = &syllables[start..end];
-            let hash = lattice_span_cache_hash(span_limit, span);
+            hash = fnv1a_mix(fnv1a_separate(hash), &syllables[end - 1]);
             hashes.push(hash);
             if let Some(cached) = cache.get_ref(&hash) {
                 if cached.span_limit == span_limit && span_key_matches(&cached.span, span) {
@@ -3745,9 +3890,7 @@ fn warm_fast_span_cache(
     }
     if cache.len().saturating_add(misses.len()) > cache.capacity() {
         for hash in hits {
-            if let Some(cached) = cache.remove(&hash) {
-                cache.insert(hash, cached);
-            }
+            cache.requeue(&hash);
         }
     }
     let mut intact = None;

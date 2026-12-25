@@ -81,6 +81,22 @@ impl PinyinDatabase {
         Self::open_with_extra_mmap(path, read_only, overlay, None)
     }
 
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn from_shared_mmap(store: Arc<MmapPinyinStore>) -> Self {
+        let overlay = SharedUserOverlay::default();
+        let overlay_generation = overlay.generation();
+        Self {
+            connection: None,
+            mmap: Some(store),
+            extra_mmap: None,
+            read_only: true,
+            data_version: None,
+            overlay,
+            overlay_generation,
+            character_readings: Mutex::default(),
+        }
+    }
+
     pub(crate) fn open_with_extra_mmap(
         path: &Path,
         read_only: bool,

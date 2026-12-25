@@ -36,6 +36,9 @@ pub struct NgramTable {
     index: Vec<u32>,
     /// 表中最大的正分数，供九键词网格上界剪枝跳过必被淘汰的二元查表。
     max_positive_score: f32,
+    /// 同代只读映射的内容摘要缓存，避免每次构建或打开整句索引时重复对 12 MB 表算 SHA-256。
+    #[cfg(any(feature = "sentence-prototype", test))]
+    fingerprint: OnceLock<[u8; 32]>,
 }
 
 /// 同一二元评分行的前词及分隔符散列，只在模块内部继续混入后词。
@@ -75,50 +78,114 @@ impl NgramTable {
         if bytes.len() != needed {
             return None;
         }
-        let mut table = NgramTable {
+        // 键区与值区在文件内各自连续存放；分开顺序扫描以消除跨 8 MB 双流抖动并利用向量化求最大正分。
+        let values_offset = HEADER_BYTES + count * 8;
+        let scan_tables = || -> Option<(Vec<u32>, f32)> {
+            let (keys_raw, _) = bytes[HEADER_BYTES..values_offset].as_chunks::<8>();
+            let mut index = vec![count as u32; (1 << INDEX_BITS) + 1];
+            let mut next_bucket = 0usize;
+            let mut previous = 0u64;
+            for (position, raw) in keys_raw.iter().enumerate() {
+                let key = u64::from_le_bytes(*raw);
+                if position > 0 && previous > key {
+                    return None;
+                }
+                previous = key;
+                let bucket = (key >> INDEX_SHIFT) as usize;
+                if bucket >= next_bucket {
+                    index[next_bucket..=bucket].fill(position as u32);
+                    next_bucket = bucket + 1;
+                }
+            }
+
+            let (vals_raw, _) = bytes[values_offset..needed].as_chunks::<4>();
+            let mut lanes = [0.0f32; 8];
+            let (chunks8, tail) = vals_raw.as_chunks::<8>();
+            for group in chunks8 {
+                for j in 0..8 {
+                    let v = f32::from_le_bytes(group[j]);
+                    if v > lanes[j] {
+                        lanes[j] = v;
+                    }
+                }
+            }
+            let mut max_positive = lanes.into_iter().fold(0.0f32, f32::max);
+            for raw in tail {
+                let v = f32::from_le_bytes(*raw);
+                if v > max_positive {
+                    max_positive = v;
+                }
+            }
+            Some((index, max_positive))
+        };
+
+        #[cfg(any(feature = "sentence-prototype", test))]
+        let (scanned, pre_fingerprint) = if count >= 250_000 {
+            std::thread::scope(|scope| {
+                let hash_job = scope.spawn(|| {
+                    #[cfg(feature = "sentence-prototype")]
+                    {
+                        crate::lattice::sentence::sha256_digest(&bytes[..])
+                    }
+                    #[cfg(not(feature = "sentence-prototype"))]
+                    {
+                        use sha2::{Digest, Sha256};
+                        Sha256::digest(&bytes[..]).into()
+                    }
+                });
+                let scanned = scan_tables();
+                let digest = hash_job.join().ok();
+                (scanned, digest)
+            })
+        } else {
+            (scan_tables(), None)
+        };
+        #[cfg(not(any(feature = "sentence-prototype", test)))]
+        let scanned = scan_tables();
+
+        let (index, max_positive) = scanned?;
+        #[cfg(any(feature = "sentence-prototype", test))]
+        let fingerprint = {
+            let cell = OnceLock::new();
+            if let Some(d) = pre_fingerprint {
+                let _ = cell.set(d);
+            }
+            cell
+        };
+
+        Some(NgramTable {
             bytes,
             count,
-            index: Vec::new(),
-            max_positive_score: 0.0,
-        };
-        // Binary search returns wrong answers rather than misses on an unsorted file, so a file built by a different tool is refused here (NG:131-134). 桶索引在同一遍里建好，不再多扫一遍映射。
-        let mut index = Vec::with_capacity((1 << INDEX_BITS) + 1);
-        let mut previous = 0;
-        let mut max_positive = 0.0f32;
-        for position in 0..count {
-            let key = table.key_at(position);
-            if position > 0 && previous > key {
-                return None;
-            }
-            previous = key;
-            let value = table.value_at(position);
-            if value > max_positive {
-                max_positive = value;
-            }
-            let bucket = (key >> INDEX_SHIFT) as usize;
-            while index.len() <= bucket {
-                index.push(position as u32);
-            }
-        }
-        index.resize((1 << INDEX_BITS) + 1, count as u32);
-        table.index = index;
-        table.max_positive_score = max_positive;
-        Some(table)
+            index,
+            max_positive_score: max_positive,
+            #[cfg(any(feature = "sentence-prototype", test))]
+            fingerprint,
+        })
     }
 
     /// Cache recent tables by path, remembering a missing file too, so a generation without tables is not probed on every query (NG:138-147).
     pub fn shared(path: &Path) -> Option<Arc<NgramTable>> {
-        let mut loaded = SHARED
-            .get_or_init(|| {
-                Mutex::new(LruCache::new(
-                    NonZeroUsize::new(SHARED_CACHE_CAPACITY).unwrap(),
-                ))
-            })
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Self::shared_cached(&mut loaded, path)
+        let cache = SHARED.get_or_init(|| {
+            Mutex::new(LruCache::new(
+                NonZeroUsize::new(SHARED_CACHE_CAPACITY).unwrap(),
+            ))
+        });
+        {
+            let mut loaded = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = loaded.get(path) {
+                return cached.clone();
+            }
+        }
+        let table = NgramTable::load(path).map(Arc::new);
+        let mut loaded = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = loaded.get(path) {
+            return existing.clone();
+        }
+        loaded.put(path.to_path_buf(), table.clone());
+        table
     }
 
+    #[cfg(test)]
     fn shared_cached(
         loaded: &mut LruCache<PathBuf, Option<Arc<NgramTable>>>,
         path: &Path,
@@ -166,6 +233,22 @@ impl NgramTable {
         self.max_positive_score
     }
 
+    /// 构建与映射时核对搭配表和词编号索引来自同一代。
+    #[cfg(any(feature = "sentence-prototype", test))]
+    pub(super) fn sentence_fingerprint(&self) -> [u8; 32] {
+        *self.fingerprint.get_or_init(|| {
+            #[cfg(feature = "sentence-prototype")]
+            {
+                crate::lattice::sentence::sha256_digest(&self.bytes[..])
+            }
+            #[cfg(not(feature = "sentence-prototype"))]
+            {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(&self.bytes[..]).into()
+            }
+        })
+    }
+
     /// 按 `bigram_key` 给出的键查表，与 `bigram` 的结果相同。
     pub fn score(&self, key: u64) -> f32 {
         self.lookup(key)
@@ -179,6 +262,7 @@ impl NgramTable {
         self.lookup(fnv1a_words(&[before, previous, next]))
     }
 
+    #[cfg(test)]
     fn key_at(&self, index: usize) -> u64 {
         let at = HEADER_BYTES + index * 8;
         u64::from_le_bytes(self.bytes[at..at + 8].try_into().expect("eight key bytes"))

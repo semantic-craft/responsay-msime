@@ -268,14 +268,14 @@ impl CandidateQueries {
         let mut rows: Vec<_> = self
             .mmap
             .iter()
-            .flat_map(|mmap| &mmap.quick)
+            .flat_map(|mmap| mmap.quick())
             .filter(visible)
             .cloned()
             .collect();
         if let Some(extra) = &self.extra_pinyin_mmap {
             crate::dictionary::merge_layered_rows(
                 &mut rows,
-                extra.quick.iter().filter(visible).cloned().collect(),
+                extra.quick().iter().filter(visible).cloned().collect(),
             );
         }
         rows.extend(quick.upserts.iter().filter(|r| matches(&r.key)).map(|r| {
