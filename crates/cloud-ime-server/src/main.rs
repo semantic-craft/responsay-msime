@@ -7,9 +7,7 @@ use axum::{
     Json, Router,
 };
 use lru::LruCache;
-use msime_engine::{
-    assets, Command, RuntimePaths, SchemeSet, SchemeType, Session, SessionOptions,
-};
+use msime_engine::{assets, Command, RuntimePaths, SchemeSet, SchemeType, Session, SessionOptions};
 use protocol::{Answer, Candidate, Health, Query};
 use std::{
     collections::{HashSet, VecDeque},

@@ -3311,7 +3311,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
- "unicode-segmentation",
  "vi",
  "wana_kana",
  "winapi-util",
@@ -3458,6 +3457,8 @@ dependencies = [
 name = "msime-onnx-rerank"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "memmap2",
  "msime-engine",
  "ort",
  "serde",

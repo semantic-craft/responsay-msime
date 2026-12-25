@@ -110,8 +110,11 @@ impl Image {
 pub(crate) struct MmapPinyinStore {
     image: Image,
     pub(super) offensive: crate::lattice::offensive::OffensiveWords,
-    pub(crate) quick: Vec<DictRow>,
+    quick: OnceLock<Vec<DictRow>>,
+    quick_offset: usize,
     valid_extra: OnceLock<bool>,
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    max_single_char_weights: OnceLock<Box<[u32]>>,
 }
 impl MmapPinyinStore {
     #[cfg(test)]
@@ -124,12 +127,41 @@ impl MmapPinyinStore {
         let mut store = Self {
             image,
             offensive: Default::default(),
-            quick: Vec::new(),
+            quick: OnceLock::new(),
+            quick_offset: 0,
             valid_extra: OnceLock::new(),
+            #[cfg(any(test, feature = "sentence-prototype"))]
+            max_single_char_weights: OnceLock::new(),
         };
         store.validate_layout()?;
         store.load_metadata()?;
         Ok(store)
+    }
+
+    pub(crate) fn quick(&self) -> &[DictRow] {
+        self.quick.get_or_init(|| {
+            let s = self.image.s(0);
+            let mut at = self.quick_offset;
+            let count = word(s, at);
+            at += 4;
+            let mut rows = Vec::with_capacity(count);
+            for _ in 0..count {
+                let kl = word(s, at);
+                let vl = word(s, at + 4);
+                let weight = word(s, at + 8) as i64;
+                at += 12;
+                let Ok(key) = text(s, at, kl) else { break };
+                at += kl;
+                let Ok(value) = text(s, at, vl) else { break };
+                at += vl;
+                rows.push(DictRow {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    weight,
+                });
+            }
+            rows
+        })
     }
     pub(crate) fn shared(path: &Path) -> Option<Arc<Self>> {
         static CACHE: MmapCache<MmapPinyinStore> = MmapCache::new();
@@ -144,6 +176,11 @@ impl MmapPinyinStore {
             .valid_extra
             .get_or_init(|| store.verify_integrity().is_ok()))
         .then_some(store)
+    }
+    /// 主词库发布时写入的内容摘要。预构建的整句索引必须与当前代相同。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn sentence_fingerprint(&self) -> &[u8] {
+        &self.image.map[24..56]
     }
     /// 只在构建实验索引时遍历主表，复用映射的长度检查和禁词表。
     #[cfg(any(test, feature = "sentence-prototype"))]
@@ -178,9 +215,93 @@ impl MmapPinyinStore {
         self.exact(&table, key, limit)
     }
 
+    /// 零堆分配同音词切片查询：直接借用只读映射中的词面与权重，消除逐音节构造 `DictRow` 字符串风暴。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn homophone_slices<'a>(
+        &'a self,
+        key: &str,
+        syllables: usize,
+        limit: usize,
+        out: &mut Vec<(&'a str, i64)>,
+    ) {
+        out.clear();
+        if limit == 0 {
+            return;
+        }
+        let Some(first) = key.bytes().next().filter(u8::is_ascii_lowercase) else {
+            return;
+        };
+        let n = syllables.clamp(1, 8);
+        let bucket = (n - 1) * 26 + usize::from(first - b'a');
+        let m = &self.image;
+        let (a, z) = (m.w(1, bucket * 8), m.w(1, bucket * 8 + 4));
+        if z < a || z >= m.s(3).len() / 12 {
+            return;
+        }
+        let k = a + self.lower(z - a, |i| {
+            let offset = (a + i) * 12;
+            m.s(2)
+                .get(m.w(3, offset)..m.w(3, offset + 12))
+                .is_none_or(|found| found < key.as_bytes())
+        });
+        if k >= z || self.key(k) != Some(key) {
+            return;
+        }
+        let Some(posts) = self.references(3, k, 12, m.s(4).len() / 8) else {
+            return;
+        };
+        let take = posts.len().min(limit);
+        out.reserve(take);
+        for p in posts.start..posts.start + take {
+            if let Some(value) = self.value(p) {
+                out.push((value, m.w(4, p * 8 + 4) as i64));
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "sentence-prototype"))]
     pub(crate) fn excludes_sentence(&self, words: &[String], text: &str) -> bool {
         self.offensive.is_offensive_sentence(words, text)
+    }
+
+    /// 判断单字在该音节下是否为权重远低于主读音的生僻异读（如 `shui -> 说`、`shai -> 色`、`dai -> 大`），
+    /// 防止无音节感知的纯字级语言模型把异读单字当作其高频主读音加分；双字及以上固定词条不受影响。
+    #[cfg(any(test, feature = "sentence-prototype"))]
+    pub(crate) fn is_minor_single_char_heteronym(&self, ch: char, weight: i64) -> bool {
+        if weight <= 0 || !('一'..='\u{9fff}').contains(&ch) {
+            return false;
+        }
+        let table = self.max_single_char_weights.get_or_init(|| {
+            let mut max_w = vec![0u32; 0x5201].into_boxed_slice();
+            let m = &self.image;
+            let posts_total = m.s(4).len() / 8;
+            let start_k = m.w(1, 0);
+            let end_k = m.w(1, 25 * 8 + 4).min(m.s(3).len() / 12 - 1);
+            for k in start_k..end_k {
+                let Some(posts) = self.references(3, k, 12, posts_total) else {
+                    continue;
+                };
+                for p in posts.take(24) {
+                    let Some(val) = self.value(p) else {
+                        continue;
+                    };
+                    let mut chars = val.chars();
+                    let (Some(c), None) = (chars.next(), chars.next()) else {
+                        continue;
+                    };
+                    if ('一'..='\u{9fff}').contains(&c) {
+                        let idx = (c as usize) - 0x4dff;
+                        let w = u32::try_from(m.w(4, p * 8 + 4)).unwrap_or(u32::MAX);
+                        if w > max_w[idx] {
+                            max_w[idx] = w;
+                        }
+                    }
+                }
+            }
+            max_w
+        });
+        let dominant = u64::from(table[(ch as usize) - 0x4dff]);
+        dominant >= (weight as u64).saturating_mul(128)
     }
 
     fn key(&self, i: usize) -> Option<&str> {
@@ -472,19 +593,18 @@ impl MmapPinyinStore {
                 exempt: flag != 0,
             });
         }
-        let mut quick = Vec::new();
+        let quick_offset = at;
         for _ in 0..take(&mut at)? {
             let kl = take(&mut at)?;
             let vl = take(&mut at)?;
-            let weight = take(&mut at)? as i64;
-            let key = text(s, at, kl)?.to_owned();
+            let _weight = take(&mut at)? as i64;
+            let _key = text(s, at, kl)?;
             at += kl;
-            let value = text(s, at, vl)?.to_owned();
+            let _value = text(s, at, vl)?;
             at += vl;
-            quick.push(DictRow { key, value, weight });
         }
         check(at == s.len())?;
-        self.quick = quick;
+        self.quick_offset = quick_offset;
         self.offensive =
             crate::lattice::offensive::OffensiveWords::from_entries(entries).unwrap_or_default();
         Ok(())
@@ -515,11 +635,21 @@ impl MmapPinyinStore {
         let Some((a, z)) = self.bucket_keys(table) else {
             return Vec::new();
         };
-        let k = a + self.lower(z - a, |i| self.key(a + i).is_none_or(|found| found < key));
+        // 键按拼写字节排序。二分比较无需为每个中间键验证字符集；
+        // 仍检查两侧偏移，并对最终命中按完整规则验证。
+        let m = &self.image;
+        if z >= m.s(3).len() / 12 {
+            return Vec::new();
+        }
+        let k = a + self.lower(z - a, |i| {
+            let offset = (a + i) * 12;
+            m.s(2)
+                .get(m.w(3, offset)..m.w(3, offset + 12))
+                .is_none_or(|found| found < key.as_bytes())
+        });
         if k >= z || self.key(k) != Some(key) {
             return Vec::new();
         }
-        let m = &self.image;
         let Some(posts) = self.references(3, k, 12, m.s(4).len() / 8) else {
             return Vec::new();
         };

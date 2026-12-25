@@ -319,19 +319,14 @@ fn parse_tsv(path: &Path) -> Result<Vec<Entry>, String> {
         {
             return Err(format!("line {}: invalid entry", line_no + 1));
         }
-        let entry = dedup
-            .entry((key, value.to_owned()))
-            .or_insert(0);
+        let entry = dedup.entry((key, value.to_owned())).or_insert(0);
         if weight > *entry {
             *entry = weight;
         }
     }
     let mut out = Vec::with_capacity(dedup.len());
     for ((key, value), weight) in dedup {
-        let jp: String = key
-            .split('\'')
-            .filter_map(|s| s.chars().next())
-            .collect();
+        let jp: String = key.split('\'').filter_map(|s| s.chars().next()).collect();
         if jp.is_empty() || !jp.bytes().all(|b| b.is_ascii_lowercase()) {
             return Err(format!("invalid jianpin derived from {key}"));
         }
@@ -354,7 +349,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
-        let mut file = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut file =
+            fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -451,12 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pinyin_mmap = compile_pinyin_mmap(&entries, build_assoc)?;
     let pack = encode_responsay_pack(&name, &pinyin_mmap)?;
     if pack.len() > max_bytes {
-        return Err(format!(
-            "pack size {} exceeds max_bytes {}",
-            pack.len(),
-            max_bytes
-        )
-        .into());
+        return Err(format!("pack size {} exceeds max_bytes {}", pack.len(), max_bytes).into());
     }
 
     if let Some(dir) = out_mmap_dir.as_deref() {
@@ -529,7 +520,10 @@ mod tests {
         let mmap = compile_pinyin_mmap(&entries, true).unwrap();
         assert_eq!(&mmap[..4], b"MSQP");
         assert_eq!(u32::from_le_bytes(mmap[4..8].try_into().unwrap()), 1);
-        assert_eq!(u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize, mmap.len());
+        assert_eq!(
+            u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize,
+            mmap.len()
+        );
         assert_eq!(u32::from_le_bytes(mmap[16..20].try_into().unwrap()), 14);
         assert_eq!(
             u32::from_le_bytes(mmap[20..24].try_into().unwrap()),
@@ -541,7 +535,10 @@ mod tests {
         assert_eq!(&pack[..4], b"RPK1");
         assert_eq!(u32::from_le_bytes(pack[4..8].try_into().unwrap()), 1);
         let payload_len = pack.len() - 32;
-        assert_eq!(&pack[payload_len..], Sha256::digest(&pack[..payload_len]).as_slice());
+        assert_eq!(
+            &pack[payload_len..],
+            Sha256::digest(&pack[..payload_len]).as_slice()
+        );
 
         write_atomic(&extra.join("msime-pinyin.mmap"), &mmap).unwrap();
         verify_with_engine(&base, &extra, &entries[0]).unwrap();

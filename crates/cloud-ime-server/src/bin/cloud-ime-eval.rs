@@ -1,6 +1,4 @@
-use msime_engine::{
-    Command, RuntimePaths, SchemeSet, SchemeType, Session, SessionOptions,
-};
+use msime_engine::{Command, RuntimePaths, SchemeSet, SchemeType, Session, SessionOptions};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -199,10 +197,7 @@ fn eval_local(
     Ok(ColumnReport {
         total: overall.total,
         overall: overall.finish(),
-        by_slice: by_slice
-            .into_iter()
-            .map(|(k, v)| (k, v.finish()))
-            .collect(),
+        by_slice: by_slice.into_iter().map(|(k, v)| (k, v.finish())).collect(),
     })
 }
 
@@ -233,10 +228,14 @@ fn post_cloud_http(
         "POST /v1/ime/cloud-candidates HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
-    let (headers, resp_body) = raw.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
+    let (headers, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
     let status: u16 = headers
         .split_whitespace()
         .nth(1)
@@ -245,8 +244,7 @@ fn post_cloud_http(
     if status != 200 {
         return Err(format!("HTTP {status}: {resp_body}"));
     }
-    let json: serde_json::Value =
-        serde_json::from_str(resp_body).map_err(|e| e.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(resp_body).map_err(|e| e.to_string())?;
     let server_ms = json["latency_ms"].as_f64().unwrap_or(0.0);
     let words: Vec<String> = json["candidates"]
         .as_array()
@@ -298,14 +296,19 @@ fn eval_cloud(
         let case = &cases[idx];
         let (local_words, _) = query_local(&mut local_session, &case.pinyin, &case.context);
         let slot0 = local_words.first().cloned().unwrap_or_default();
-        let (cloud_words, srv_ms, e2e_ms) =
-            match post_cloud_http(addr, token, &case.pinyin, &case.context, &format!("eval-{n}")) {
-                Ok(v) => v,
-                Err(_) => {
-                    errors += 1;
-                    continue;
-                }
-            };
+        let (cloud_words, srv_ms, e2e_ms) = match post_cloud_http(
+            addr,
+            token,
+            &case.pinyin,
+            &case.context,
+            &format!("eval-{n}"),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
         total += 1;
         server_latencies.push(srv_ms);
         e2e_latencies.push(e2e_ms);
@@ -411,7 +414,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lexicon = lexicon.ok_or("--lexicon required")?;
     let corpus_path = corpus.ok_or("--corpus required")?;
     let cases = load_corpus(&corpus_path)?;
-    eprintln!("loaded {} eval cases from {}", cases.len(), corpus_path.display());
+    eprintln!(
+        "loaded {} eval cases from {}",
+        cases.len(),
+        corpus_path.display()
+    );
 
     let local_base = eval_local(&lexicon, None, &cases)?;
     eprintln!(

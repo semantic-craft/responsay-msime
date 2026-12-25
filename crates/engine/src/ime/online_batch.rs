@@ -649,7 +649,9 @@ mod tests {
             ]
         );
 
-        let nine = words(&["云1", "云2", "云3", "云4", "云5", "云6", "云7", "云8", "云9"]);
+        let nine = words(&[
+            "云1", "云2", "云3", "云4", "云5", "云6", "云7", "云8", "云9",
+        ]);
         assert!(!validate_online_candidate_batch(
             &nine,
             CandidateSource::CloudSuggestion
