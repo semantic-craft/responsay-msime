@@ -87,63 +87,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weights = env::var_os("MAPPED_WEIGHTS");
     let mapped = env::var_os("SENTENCE_INDEX");
     let frost_prewarm = env::var_os("FROST_DIR").map(PathBuf::from);
+    let colloc_prewarm = env::var_os("COLLOC_TABLE").map(PathBuf::from);
     let phrase_prewarm = env::var_os("PHRASE_TABLE").map(PathBuf::from);
     let frost_words = flag("FROST_WORDS")?;
-    let (model_res, index_opt, _warm_frost, _warm_phrase) = std::thread::scope(|scope| {
-        let frost_task = frost_prewarm.as_deref().map(|dir| {
-            scope.spawn(move || SentenceIndex::prewarm_frost_with_words(dir, frost_words))
-        });
-        let phrase_task = phrase_prewarm
-            .as_deref()
-            .map(|p| scope.spawn(move || SentenceIndex::prewarm_phrases(p)));
-        let index_task = scope.spawn(|| match mapped.as_ref() {
-            Some(path) => SentenceIndex::mapped(&directory, &PathBuf::from(path)),
-            None => SentenceIndex::load(&directory),
-        });
-        let model_res: Result<Option<Box<dyn CandidateScorer>>, Box<dyn std::error::Error>> =
-            (|| {
-                if baseline {
-                    if edges || weights.is_some() {
-                        return Err("BASELINE 不能使用神经模型参数".into());
-                    }
-                    Ok(None)
-                } else if let Some(path) = weights {
-                    if edges || prefix_limit > 256 {
-                        return Err("映射版自带边缓存，须显式设置 PREFIX_LIMIT≤256".into());
-                    }
-                    eprintln!("weights=mapped");
-                    let mut mapped = MappedScorer::open_with_storage(
-                        &PathBuf::from(path),
-                        prefix_limit,
-                        flag("BF16_KV")?,
-                    )?;
-                    mapped.diagnostics = flag("WEIGHT_STATS")?;
-                    if env::var_os("COMPACT_KV").is_some() {
-                        mapped.compact = flag("COMPACT_KV")?;
-                    }
-                    Ok(Some(Box::new(mapped) as Box<dyn CandidateScorer>))
-                } else {
-                    let directory = PathBuf::from(env::var("MODEL")?);
-                    let scorer = OnnxScorer::load_file(
-                        &directory.join("lm_step.ort"),
-                        &fs::read_to_string(directory.join("model.json"))?,
-                        &fs::read_to_string(directory.join("vocab.json"))?,
-                        1,
-                        arena,
-                    )?
-                    .with_prefix_limit(prefix_limit);
-                    Ok(Some(Box::new(if edges {
-                        scorer.with_edge_memo()
+    let (model_res, index_opt, _warm_colloc, _warm_frost, _warm_phrase) =
+        std::thread::scope(|scope| {
+            let colloc_task = colloc_prewarm
+                .as_deref()
+                .map(|p| scope.spawn(move || SentenceIndex::prewarm_collocations(p)));
+            let frost_task = frost_prewarm.as_deref().map(|dir| {
+                scope.spawn(move || SentenceIndex::prewarm_frost_with_words(dir, frost_words))
+            });
+            let phrase_task = phrase_prewarm
+                .as_deref()
+                .map(|p| scope.spawn(move || SentenceIndex::prewarm_phrases(p)));
+            let index_task = scope.spawn(|| match mapped.as_ref() {
+                Some(path) => SentenceIndex::mapped(&directory, &PathBuf::from(path)),
+                None => SentenceIndex::load(&directory),
+            });
+            let model_res: Result<Option<Box<dyn CandidateScorer>>, Box<dyn std::error::Error>> =
+                (|| {
+                    if baseline {
+                        if edges || weights.is_some() {
+                            return Err("BASELINE 不能使用神经模型参数".into());
+                        }
+                        Ok(None)
+                    } else if let Some(path) = weights {
+                        if edges || prefix_limit > 256 {
+                            return Err("映射版自带边缓存，须显式设置 PREFIX_LIMIT≤256".into());
+                        }
+                        eprintln!("weights=mapped");
+                        let mut mapped = MappedScorer::open_with_storage(
+                            &PathBuf::from(path),
+                            prefix_limit,
+                            flag("BF16_KV")?,
+                        )?;
+                        mapped.diagnostics = flag("WEIGHT_STATS")?;
+                        if env::var_os("COMPACT_KV").is_some() {
+                            mapped.compact = flag("COMPACT_KV")?;
+                        }
+                        Ok(Some(Box::new(mapped) as Box<dyn CandidateScorer>))
                     } else {
-                        scorer
-                    }) as Box<dyn CandidateScorer>))
-                }
-            })();
-        let warm_f = frost_task.and_then(|t| t.join().ok().flatten());
-        let warm_p = phrase_task.and_then(|t| t.join().ok().flatten());
-        let idx = index_task.join().ok().flatten();
-        (model_res, idx, warm_f, warm_p)
-    });
+                        let directory = PathBuf::from(env::var("MODEL")?);
+                        let scorer = OnnxScorer::load_file(
+                            &directory.join("lm_step.ort"),
+                            &fs::read_to_string(directory.join("model.json"))?,
+                            &fs::read_to_string(directory.join("vocab.json"))?,
+                            1,
+                            arena,
+                        )?
+                        .with_prefix_limit(prefix_limit);
+                        Ok(Some(Box::new(if edges {
+                            scorer.with_edge_memo()
+                        } else {
+                            scorer
+                        }) as Box<dyn CandidateScorer>))
+                    }
+                })();
+            let warm_c = colloc_task.and_then(|t| t.join().ok().flatten());
+            let warm_f = frost_task.and_then(|t| t.join().ok().flatten());
+            let warm_p = phrase_task.and_then(|t| t.join().ok().flatten());
+            let idx = index_task.join().ok().flatten();
+            (model_res, idx, warm_c, warm_f, warm_p)
+        });
     let mut model = model_res?;
     eprintln!("edges={edges}");
     let index = index_opt.ok_or("读取词库或整句索引失败")?;
@@ -243,7 +249,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || options.semantic
         || options.forward
         || options.backward;
-    if (requested && env::var_os("FROST_DIR").is_none())
+    let has_colloc = env::var_os("COLLOC_TABLE").is_some();
+    if (requested && env::var_os("FROST_DIR").is_none() && !has_colloc)
+        || (has_colloc
+            && (options.words
+                || options.sequence
+                || options.concepts
+                || options.semantic
+                || options.forward
+                || options.backward))
         || (!neural
             && (options.words
                 || options.sequence
@@ -253,13 +267,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || options.backward
                 || (options.wanxiang && !retain)))
     {
-        return Err("请为外部数据指定 FROST_DIR 和对应的词图策略".into());
+        return Err("请为外部数据指定 FROST_DIR 或 COLLOC_TABLE 和对应的词图策略".into());
     }
     eprintln!(
-        "words={} grammar={} semantic={} forward={} backward={}",
-        options.words, options.wanxiang, options.semantic, options.forward, options.backward
+        "words={} grammar={} colloc={} semantic={} forward={} backward={}",
+        options.words,
+        options.wanxiang,
+        has_colloc,
+        options.semantic,
+        options.forward,
+        options.backward
     );
-    let index = if let Some(dir) = env::var_os("FROST_DIR") {
+    let index = if let Some(path) = env::var_os("COLLOC_TABLE") {
+        index.with_collocations(&PathBuf::from(path), options.links)?
+    } else if let Some(dir) = env::var_os("FROST_DIR") {
         index.with_frost(&PathBuf::from(dir), options)?
     } else {
         index
@@ -273,7 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         index
     };
     let index = Arc::new(index);
-    drop((_warm_frost, _warm_phrase));
+    drop((_warm_colloc, _warm_frost, _warm_phrase));
     eprintln!(
         "load_us={} capture={capture} finalists={finalists}",
         loading.elapsed().as_micros()

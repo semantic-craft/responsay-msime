@@ -251,7 +251,15 @@ impl SemanticBeam {
         let mut order: Vec<_> = (0..texts.len()).collect();
         order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
         // 只在接近截断线的前缀里查搭配，避免每个同音字都读语法表。
-        if let Some(pack) = &index.frost {
+        if let Some(table) = &index.colloc {
+            let count = order.len().min(WIDTH * 2);
+            let leaders = &mut order[..count];
+            let mut ranks = vec![0.; texts.len()];
+            for &i in leaders.iter() {
+                ranks[i] = scores[i] * end as f32 + table.tail(&texts[i].text);
+            }
+            leaders.sort_unstable_by(|&a, &b| ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)));
+        } else if let Some(pack) = &index.frost {
             if pack.uses_grammar() || pack.pairs() || pack.options.early_context {
                 let count = order.len().min(if pack.pairs() {
                     WIDTH + RESERVE

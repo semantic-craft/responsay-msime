@@ -191,37 +191,8 @@ impl Frost {
 
     // 每条已经入束的词边仅算一次。长短左文命中同一右词取最大值。
     pub(super) fn link(&self, before: &str, previous: &str, word: &str) -> f32 {
-        let mut codes = [0u64; 7];
-        let mut n = 0;
-        let mut first = 0;
-        let mut second = 0;
-        for (part, text) in [before, previous, word].into_iter().enumerate() {
-            if part == 0 && (text.len() + previous.len() > 12 || text == super::SENTENCE_START) {
-                continue;
-            }
-            for ch in text.chars() {
-                if n == 7 || !('一'..='\u{9fff}').contains(&ch) {
-                    return 0.;
-                }
-                codes[n] = ch as u64 - 0x4dff;
-                n += 1;
-            }
-            if part == 0 {
-                first = n;
-            }
-            if part == 1 {
-                second = n;
-            }
-        }
-        if second > 4 || second == first || n - second > 3 || n == second {
-            return 0.;
-        }
         let data = &self.image[u32_at(&self.image, self.image.len() - 56)..];
-        let mut result = exact_pair(data, &codes[first..second], &codes[second..n]);
-        if first > 0 {
-            result = result.max(exact_pair(data, &codes[..second], &codes[second..n]));
-        }
-        result
+        link_on_table(data, before, previous, word)
     }
 
     // 两三个邻键替换只有在后续完整词提供明确搭配时才有机会挑战合法原拼。
@@ -230,34 +201,8 @@ impl Frost {
         if !self.uses_grammar() {
             return 0.;
         }
-        let mut codes = [0u64; 7];
-        let mut n = 0;
-        let mut first = 0;
-        let mut second = 0;
-        for (part, word) in [changed, bridge, next].iter().enumerate() {
-            for ch in word.chars() {
-                if n == codes.len() || !('一'..='\u{9fff}').contains(&ch) {
-                    return 0.;
-                }
-                codes[n] = ch as u64 - 0x4dff;
-                n += 1;
-            }
-            if part == 0 {
-                first = n;
-            }
-            if part == 1 {
-                second = n;
-            }
-        }
-        if first < 2 || n < 4 {
-            return 0.;
-        }
         let data = &self.image[u32_at(&self.image, self.image.len() - 56)..];
-        [first, second]
-            .into_iter()
-            .filter(|&at| at <= 4 && n - at <= 3 && at < n)
-            .map(|at| exact_pair(data, &codes[..at], &codes[at..n]))
-            .fold(0., f32::max)
+        support_on_table(data, changed, bridge, next)
     }
 
     pub(super) fn prefer_compact(&self, compact: &str, full: &str) -> bool {
@@ -267,69 +212,21 @@ impl Frost {
 
     // 变化前后六字覆盖一条过界搭配的最大跨度，无须对全句再评分。
     pub(super) fn grammar_delta(&self, compact: &str, full: &str) -> Option<f32> {
-        if !self.uses_grammar() || compact == full || compact.len() != full.len() {
+        if !self.uses_grammar() {
             return None;
         }
-        let n = compact.chars().count();
-        if !(4..=super::MAX_SENTENCE_CHARS).contains(&n) || full.chars().count() != n {
-            return None;
-        }
-        let first = compact
-            .chars()
-            .zip(full.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let last = compact
-            .chars()
-            .rev()
-            .zip(full.chars().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        if n - first - last > 6 {
-            return None;
-        }
-        let local = |s: &str| {
-            let mut codes = [0; 18];
-            let mut len = 0;
-            let from = first.saturating_sub(6);
-            for c in s.chars().take(n - last + 6).skip(from) {
-                if !('一'..='\u{9fff}').contains(&c) {
-                    return None;
-                }
-                codes[len] = c as u64 - 0x4dff;
-                len += 1;
-            }
-            let data = &self.image[u32_at(&self.image, self.image.len() - 56)..];
-            let lo = (first - from).saturating_sub(2).max(1);
-            let hi = (n - last - from + 4).min(len);
-            Some(
-                (lo..hi)
-                    .map(|i| transition(data, &codes[..i], &codes[i..len]))
-                    .sum::<f32>(),
-            )
-        };
-        Some(local(compact)? - local(full)?)
+        let data = &self.image[u32_at(&self.image, self.image.len() - 56)..];
+        grammar_delta_on_table(data, compact, full)
     }
 
     // 剪枝前只读取新完成的边，至多回看四字，避免按每一列重算整句。
     pub fn tail(&self, text: &str) -> f32 {
-        let mut codes = [0; 5];
-        let mut start = 5;
-        for c in text.chars().rev().take(5) {
-            if !('一'..='\u{9fff}').contains(&c) {
-                break;
-            }
-            start -= 1;
-            codes[start] = c as u64 - 0x4dff;
-        }
-        if start >= 4 {
-            return 0.;
-        }
         let offset = u32_at(&self.image, self.image.len() - 56);
-        transition(&self.image[offset..], &codes[start..4], &codes[4..])
+        tail_on_table(&self.image[offset..], text)
     }
 
     // 给变化的词边加局部证据。长上下文由原神经模型处理。
+    #[cfg(test)]
     pub fn bonus(&self, text: &str) -> f32 {
         if !self.options.wanxiang && !self.options.semantic {
             return 0.;
@@ -365,28 +262,6 @@ impl Frost {
 
     /// 同一批候选通常共享绝大部分汉字，仅在差异窗口重算受影响的局部语法/语义边，结果逐位一致。
     pub(super) fn bonus_series(&self, texts: &[&str], out: &mut [f32]) {
-        debug_assert_eq!(texts.len(), out.len());
-        if (!self.options.wanxiang && !self.options.semantic) || texts.is_empty() {
-            return;
-        }
-        let encode = |s: &str, buf: &mut [u64; super::MAX_SENTENCE_CHARS]| -> Option<usize> {
-            let mut len = 0usize;
-            for ch in s.chars() {
-                if len >= buf.len() || !('\u{4e00}'..='\u{9fff}').contains(&ch) {
-                    return None;
-                }
-                buf[len] = ch as u64 - 0x4dff;
-                len += 1;
-            }
-            Some(len)
-        };
-        let mut base_codes = [0u64; super::MAX_SENTENCE_CHARS];
-        let Some(n) = encode(texts[0], &mut base_codes).filter(|&n| n > 0) else {
-            for (t, dst) in texts.iter().zip(out.iter_mut()) {
-                *dst += self.bonus(t);
-            }
-            return;
-        };
         let gram_data = self
             .options
             .wanxiang
@@ -395,85 +270,284 @@ impl Frost {
             .options
             .semantic
             .then(|| &self.image[u32_at(&self.image, self.image.len() - 24)..]);
-        let mut base_trans = [0.0f32; super::MAX_SENTENCE_CHARS];
-        let mut base_sem = [0.0f32; super::MAX_SENTENCE_CHARS];
-        let mut base_score = 0.0f32;
+        bonus_series_on_table(gram_data, sem_data, texts, out);
+    }
+}
+
+pub(super) fn link_on_table(data: &[u8], before: &str, previous: &str, word: &str) -> f32 {
+    let mut codes = [0u64; 7];
+    let mut n = 0;
+    let mut first = 0;
+    let mut second = 0;
+    for (part, text) in [before, previous, word].into_iter().enumerate() {
+        if part == 0 && (text.len() + previous.len() > 12 || text == super::SENTENCE_START) {
+            continue;
+        }
+        for ch in text.chars() {
+            if n == 7 || !('一'..='\u{9fff}').contains(&ch) {
+                return 0.;
+            }
+            codes[n] = ch as u64 - 0x4dff;
+            n += 1;
+        }
+        if part == 0 {
+            first = n;
+        }
+        if part == 1 {
+            second = n;
+        }
+    }
+    if second > 4 || second == first || n - second > 3 || n == second {
+        return 0.;
+    }
+    let mut result = exact_pair(data, &codes[first..second], &codes[second..n]);
+    if first > 0 {
+        result = result.max(exact_pair(data, &codes[..second], &codes[second..n]));
+    }
+    result
+}
+
+pub(super) fn support_on_table(data: &[u8], changed: &str, bridge: &str, next: &str) -> f32 {
+    let mut codes = [0u64; 7];
+    let mut n = 0;
+    let mut first = 0;
+    let mut second = 0;
+    for (part, word) in [changed, bridge, next].iter().enumerate() {
+        for ch in word.chars() {
+            if n == codes.len() || !('一'..='\u{9fff}').contains(&ch) {
+                return 0.;
+            }
+            codes[n] = ch as u64 - 0x4dff;
+            n += 1;
+        }
+        if part == 0 {
+            first = n;
+        }
+        if part == 1 {
+            second = n;
+        }
+    }
+    if first < 2 || n < 4 {
+        return 0.;
+    }
+    [first, second]
+        .into_iter()
+        .filter(|&at| at <= 4 && n - at <= 3 && at < n)
+        .map(|at| exact_pair(data, &codes[..at], &codes[at..n]))
+        .fold(0., f32::max)
+}
+
+pub(super) fn grammar_delta_on_table(data: &[u8], compact: &str, full: &str) -> Option<f32> {
+    if compact == full || compact.len() != full.len() {
+        return None;
+    }
+    let n = compact.chars().count();
+    if !(4..=super::MAX_SENTENCE_CHARS).contains(&n) || full.chars().count() != n {
+        return None;
+    }
+    let first = compact
+        .chars()
+        .zip(full.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let last = compact
+        .chars()
+        .rev()
+        .zip(full.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if n - first - last > 6 {
+        return None;
+    }
+    let local = |s: &str| {
+        let mut codes = [0; 18];
+        let mut len = 0;
+        let from = first.saturating_sub(6);
+        for c in s.chars().take(n - last + 6).skip(from) {
+            if !('一'..='\u{9fff}').contains(&c) {
+                return None;
+            }
+            codes[len] = c as u64 - 0x4dff;
+            len += 1;
+        }
+        let lo = (first - from).saturating_sub(2).max(1);
+        let hi = (n - last - from + 4).min(len);
+        Some(
+            (lo..hi)
+                .map(|i| transition(data, &codes[..i], &codes[i..len]))
+                .sum::<f32>(),
+        )
+    };
+    Some(local(compact)? - local(full)?)
+}
+
+pub(super) fn tail_on_table(data: &[u8], text: &str) -> f32 {
+    let mut codes = [0; 5];
+    let mut start = 5;
+    for c in text.chars().rev().take(5) {
+        if !('一'..='\u{9fff}').contains(&c) {
+            break;
+        }
+        start -= 1;
+        codes[start] = c as u64 - 0x4dff;
+    }
+    if start >= 4 {
+        return 0.;
+    }
+    transition(data, &codes[start..4], &codes[4..])
+}
+
+#[cfg(test)]
+pub(super) fn bonus_on_table(data: &[u8], text: &str) -> f32 {
+    let mut codes = [0u64; super::MAX_SENTENCE_CHARS];
+    let n = text.chars().count();
+    if n > codes.len() {
+        return 0.;
+    }
+    for (i, ch) in text.chars().enumerate() {
+        if !('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            return 0.;
+        }
+        codes[i] = ch as u64 - 0x4dff;
+    }
+    let mut score = 0.;
+    for i in 1..n {
+        score += transition(data, &codes[..i], &codes[i..n]);
+    }
+    score
+}
+
+pub(super) fn bonus_series_on_table(
+    gram_data: Option<&[u8]>,
+    sem_data: Option<&[u8]>,
+    texts: &[&str],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(texts.len(), out.len());
+    if (gram_data.is_none() && sem_data.is_none()) || texts.is_empty() {
+        return;
+    }
+    let single_bonus = |text: &str| -> f32 {
+        let mut codes = [0u64; super::MAX_SENTENCE_CHARS];
+        let n = text.chars().count();
+        if n > codes.len() {
+            return 0.;
+        }
+        for (i, ch) in text.chars().enumerate() {
+            if !('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                return 0.;
+            }
+            codes[i] = ch as u64 - 0x4dff;
+        }
+        let mut s = 0.;
         if let Some(data) = gram_data {
             for i in 1..n {
-                let v = transition(data, &base_codes[..i], &base_codes[i..n]);
-                base_trans[i] = v;
-                base_score += v;
+                s += transition(data, &codes[..i], &codes[i..n]);
             }
         }
         if let Some(data) = sem_data {
-            for i in 0..n.saturating_sub(1) {
-                let v = 0.2 * semantic(data, base_codes[i], base_codes[i + 1]);
-                base_sem[i] = v;
-                base_score += v;
+            for pair in codes[..n].windows(2) {
+                s += 0.2 * semantic(data, pair[0], pair[1]);
             }
         }
-        out[0] += base_score;
-        let valid_trans_mask = if n <= 1 {
-            0u64
-        } else if n == 64 {
-            !1u64
-        } else {
-            ((1u64 << n) - 1) & !1u64
+        s
+    };
+    let encode = |s: &str, buf: &mut [u64; super::MAX_SENTENCE_CHARS]| -> Option<usize> {
+        let mut len = 0usize;
+        for ch in s.chars() {
+            if len >= buf.len() || !('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                return None;
+            }
+            buf[len] = ch as u64 - 0x4dff;
+            len += 1;
+        }
+        Some(len)
+    };
+    let mut base_codes = [0u64; super::MAX_SENTENCE_CHARS];
+    let Some(n) = encode(texts[0], &mut base_codes).filter(|&n| n > 0) else {
+        for (t, dst) in texts.iter().zip(out.iter_mut()) {
+            *dst += single_bonus(t);
+        }
+        return;
+    };
+    let mut base_trans = [0.0f32; super::MAX_SENTENCE_CHARS];
+    let mut base_sem = [0.0f32; super::MAX_SENTENCE_CHARS];
+    let mut base_score = 0.0f32;
+    if let Some(data) = gram_data {
+        for i in 1..n {
+            let v = transition(data, &base_codes[..i], &base_codes[i..n]);
+            base_trans[i] = v;
+            base_score += v;
+        }
+    }
+    if let Some(data) = sem_data {
+        for i in 0..n.saturating_sub(1) {
+            let v = 0.2 * semantic(data, base_codes[i], base_codes[i + 1]);
+            base_sem[i] = v;
+            base_score += v;
+        }
+    }
+    out[0] += base_score;
+    let valid_trans_mask = if n <= 1 {
+        0u64
+    } else if n == 64 {
+        !1u64
+    } else {
+        ((1u64 << n) - 1) & !1u64
+    };
+    let valid_sem_mask = if n <= 1 { 0u64 } else { (1u64 << (n - 1)) - 1 };
+    let mut codes = [0u64; super::MAX_SENTENCE_CHARS];
+    for (text, dst) in texts[1..].iter().zip(out[1..].iter_mut()) {
+        let Some(m) = encode(text, &mut codes) else {
+            continue;
         };
-        let valid_sem_mask = if n <= 1 { 0u64 } else { (1u64 << (n - 1)) - 1 };
-        let mut codes = [0u64; super::MAX_SENTENCE_CHARS];
-        for (text, dst) in texts[1..].iter().zip(out[1..].iter_mut()) {
-            let Some(m) = encode(text, &mut codes) else {
-                continue;
-            };
-            if m != n {
-                *dst += self.bonus(text);
-                continue;
-            }
-            let mut changed = 0u64;
-            for j in 0..n {
-                if codes[j] != base_codes[j] {
-                    changed |= 1u64 << j;
-                }
-            }
-            if changed == 0 {
-                *dst += base_score;
-                continue;
-            }
-            let mut score = 0.0f32;
-            if let Some(data) = gram_data {
-                let mut trans = base_trans;
-                let mut dirty = ((changed >> 2)
-                    | (changed >> 1)
-                    | changed
-                    | (changed << 1)
-                    | (changed << 2)
-                    | (changed << 3)
-                    | (changed << 4))
-                    & valid_trans_mask;
-                while dirty != 0 {
-                    let i = dirty.trailing_zeros() as usize;
-                    dirty &= dirty - 1;
-                    trans[i] = transition(data, &codes[..i], &codes[i..n]);
-                }
-                for &v in &trans[1..n] {
-                    score += v;
-                }
-            }
-            if let Some(data) = sem_data {
-                let mut sem = base_sem;
-                let mut dirty = ((changed >> 1) | changed) & valid_sem_mask;
-                while dirty != 0 {
-                    let i = dirty.trailing_zeros() as usize;
-                    dirty &= dirty - 1;
-                    sem[i] = 0.2 * semantic(data, codes[i], codes[i + 1]);
-                }
-                for &v in &sem[..n - 1] {
-                    score += v;
-                }
-            }
-            *dst += score;
+        if m != n {
+            *dst += single_bonus(text);
+            continue;
         }
+        let mut changed = 0u64;
+        for j in 0..n {
+            if codes[j] != base_codes[j] {
+                changed |= 1u64 << j;
+            }
+        }
+        if changed == 0 {
+            *dst += base_score;
+            continue;
+        }
+        let mut score = 0.0f32;
+        if let Some(data) = gram_data {
+            let mut trans = base_trans;
+            let mut dirty = ((changed >> 2)
+                | (changed >> 1)
+                | changed
+                | (changed << 1)
+                | (changed << 2)
+                | (changed << 3)
+                | (changed << 4))
+                & valid_trans_mask;
+            while dirty != 0 {
+                let i = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                trans[i] = transition(data, &codes[..i], &codes[i..n]);
+            }
+            for &v in &trans[1..n] {
+                score += v;
+            }
+        }
+        if let Some(data) = sem_data {
+            let mut sem = base_sem;
+            let mut dirty = ((changed >> 1) | changed) & valid_sem_mask;
+            while dirty != 0 {
+                let i = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                sem[i] = 0.2 * semantic(data, codes[i], codes[i + 1]);
+            }
+            for &v in &sem[..n - 1] {
+                score += v;
+            }
+        }
+        *dst += score;
     }
 }
 

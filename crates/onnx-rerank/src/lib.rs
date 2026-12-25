@@ -4,11 +4,13 @@
 //!
 //! 引擎本身保持纯 Rust：这个 crate 在引擎之外，由宿主挂到 `Runtime` 上，见 `.agents/notes/implemented/architecture/2026-11-01-candidate-scorer-boundary.md`。
 
-#[cfg(feature = "sentence-prototype")]
+#[cfg(all(feature = "mapped", feature = "runtime"))]
 mod edges;
 pub mod prefix;
-#[cfg(feature = "sentence-prototype")]
+#[cfg(feature = "mapped")]
 pub mod slim;
+#[cfg(feature = "mapped")]
+pub use slim::SharedMappedScorer;
 
 #[cfg(feature = "runtime")]
 mod scorer;
