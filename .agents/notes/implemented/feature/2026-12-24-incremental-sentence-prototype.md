@@ -149,3 +149,18 @@ python3 scripts/sentence_advance_report.py --group "$REPLAY" "$work/off" "$work/
 ```
 
 取消 TAIL_KEYS 时每键都有间隔，PACE_US=0 时完全不留间隔。去掉 GAP_US 和 INCREMENTAL 后可从第六列核验候选覆盖。额外启用 LNS6=1 可比较局部投影。真机扩展的内存、发热、功耗和按空格至系统上屏延迟需要另测。
+
+### 零拷贝映射、自有搭配表与主干收口
+
+为消除跨仓依赖实验分支的孤岛状态并支持无 ONNX Runtime 的移动端链接，原型进一步补齐三项基础设施并合入 `responsay-main`（默认开关与出厂手感均不变）：
+
+- **零拷贝整句索引**：`SentenceIndex::compile` 与 `SentenceIndex::mapped`（`crates/engine/src/lattice/sentence/image.rs`）将整句索引与字序表落盘为自校验 `sentence.idx`，绑定三张主表指纹，避免按键扩展时重复重建内存索引。
+- **自有精简搭配表与去 ORT 解耦**：`sentence.colloc`（`MSQCLM01`，`crates/engine/src/lattice/sentence/colloc.rs`）仅保留精简只读搭配数据；`msime-onnx-rerank` 的 `mapped` 特性（`SharedMappedScorer` 与 `MSQ8LM01` 权重）不再依赖 `ort` 原生静态库，`runtime` 特性继续默认关闭。
+- **调试下溢修复**：修复 `crates/engine/src/lattice/sentence.rs` 中五字母零编辑音节在 debug 溢出检查下的减法下溢。
+- **默认关闭门禁不变**：`msime-engine/sentence-prototype` 与 `msime-onnx-rerank/mapped` 继续默认关闭；原自动开启门槛（跨词效果提升及真机 120Hz、内存、同机对照盲打）尚未满足，宿主出厂默认值不变。
+
+#### 合入后待加固项（非阻塞）
+
+- `sentence.colloc` 当前仅抽查首尾行并校验自哈希，未绑定 `msime-pinyin.mmap` 指纹；后续可补全全行 `first + count <= edges` 边界与主词库指纹校验。
+- `sentence.idx` 映射快检可补充拼音字符集与树边字母一致性核验，避免篡改后的自哈希文件触发位移 panic。
+- `crates/engine/src/lattice/ngram.rs` 中 `NgramTable::load` 的 SHA-256 计算条件包含 `test`，默认特性单测会额外开哈希线程（不影响非测试构建）。
