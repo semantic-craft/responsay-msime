@@ -579,7 +579,17 @@ impl QuanpinDictionary {
         bigram: Arc<crate::lattice::ngram::NgramTable>,
         trigram: Arc<crate::lattice::ngram::NgramTable>,
         lean: bool,
+        mobile_recall: bool,
     ) -> Self {
+        // 仅缩短移动端完整解码结果的 FIFO，不缩短用于逐键续算的前缀缓存。
+        // 键入长句后清空时最多释放 8 组完整结果，常用的短距离退格仍可命中。
+        let decode_capacity = if !lean {
+            128
+        } else if mobile_recall && crate::dictionary::fast_space_enabled() {
+            8
+        } else {
+            32
+        };
         let database = PinyinDatabase::from_shared_mmap(store);
         let sentence_tables =
             SentenceNgramTables::from_shared(bigram, trigram, database.offensive_words());
@@ -613,7 +623,7 @@ impl QuanpinDictionary {
             row_cache_version: None,
             row_cache_batch: None,
             bigram_memo: RefCell::default(),
-            sentence_decode_cache: FifoCache::new(if lean { 32 } else { 128 }),
+            sentence_decode_cache: FifoCache::new(decode_capacity),
             beam_prefixes: BeamPrefixCache::default(),
             fast_bigram: Some(FastBigramCache::with_slots(4096)),
             fast_beam_prefixes: Some(FastBeamPrefixCache::with_capacity(8)),

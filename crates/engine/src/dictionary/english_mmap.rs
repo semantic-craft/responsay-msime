@@ -100,6 +100,36 @@ impl MmapEnglishStore {
         )?;
         Ok((word, display, weight))
     }
+    /// 混输候选只需完整的英文拼写。桶内按单词排序，定位到第一行后仅复制同词的显示形式。
+    pub(super) fn exact(&self, word: &str) -> Vec<(String, String, i64)> {
+        let Some(range) = self.prefix_range(word) else {
+            return Vec::new();
+        };
+        let (mut low, mut high) = (range.start, range.end);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let Ok((key, _, _)) = self.record(mid) else {
+                return self.prefix(word);
+            };
+            if key < word {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let mut rows = Vec::new();
+        for i in low..range.end {
+            let Ok((key, display, weight)) = self.record(i) else {
+                return self.prefix(word);
+            };
+            if key != word {
+                break;
+            }
+            rows.push((key.to_owned(), display.to_owned(), weight as i64));
+        }
+        rows
+    }
+
     pub(super) fn prefix(&self, prefix: &str) -> Vec<(String, String, i64)> {
         self.prefix_rows(prefix)
             .map(|(word, display, weight)| (word.to_owned(), display.to_owned(), weight))

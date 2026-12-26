@@ -33,6 +33,7 @@ EMBEDDED = {
     "lattice/offensive_words.txt": {"MPL-2.0"},
     "lattice/mild_slang_words.txt": {"MPL-2.0"},
     "lattice/offensive_english_words.txt": {"MPL-2.0"},
+    "lattice/sentence/phrases/distill/student.q8": {"MPL-2.0"},
     # 聚合统计事实，不带许可证（维护者 2026-10-29 裁定，见 docs/third-party.md）。
     "nine_key/syllable_frequency.tsv": set(),
 }

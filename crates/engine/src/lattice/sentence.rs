@@ -112,6 +112,7 @@ pub struct SentenceIndex {
     stream: bool,
     predict_path: bool,
     mobile_recall: bool,
+    standalone_distill: bool,
     capture: bool,
     structural: bool,
     gaps: Option<gaps::GapIndex>,
@@ -335,6 +336,13 @@ impl SentenceIndex {
         self
     }
 
+    /// 仅给无法启动语义工作线程的移动会话开启同音精排。复用已挂载的字序表，
+    /// 不扩大纠错搜索、不挂载语义权重，也不改变主动关闭精排的普通会话。
+    pub fn with_mobile_distill(mut self) -> Self {
+        self.standalone_distill = true;
+        self
+    }
+
     /// 仅用于诊断匿名逐键回放。复制即时可选项本身有成本，不和正式测速混用。
     pub fn with_pool_trace(mut self) -> Self {
         self.capture = true;
@@ -475,6 +483,7 @@ impl SentenceIndex {
             stream: false,
             predict_path: false,
             mobile_recall: false,
+            standalone_distill: false,
             capture: false,
             structural: false,
             gaps,
@@ -667,6 +676,8 @@ pub struct Prediction {
     pub changes: Vec<Change>,
     /// 原拼在句中多切出一个独立元音，移动端复核选择了少一个字的纠错路径。
     pub repaired_fragment: bool,
+    /// 当前文字通过移动端同音复核。后台换成另一候选后撤销。
+    pub distilled_homophone: bool,
 }
 
 impl<'a> SentenceDecoder<'a> {
@@ -1386,6 +1397,7 @@ impl<'a> SentenceDecoder<'a> {
             edits,
             changes,
             repaired_fragment: false,
+            distilled_homophone: false,
         })
     }
 }
@@ -1438,6 +1450,7 @@ impl<'a> SentenceSession<'a> {
             index.bigram.clone(),
             index.trigram.clone(),
             index.retain && index.lean,
+            index.mobile_recall || index.standalone_distill,
         );
         if index.local_context() || index.phrase_table().is_some() {
             literal.set_sentence_alternatives(true);
@@ -1586,7 +1599,7 @@ impl<'a> SentenceSession<'a> {
                         .store
                         .excludes_sentence(&r.sentence_words, &r.word)
             }) {
-                prediction.text = row.word.to_string();
+                context::preview::adopt(&self.decoder.index, prediction, row, &rows[1..]);
             }
             return;
         }
@@ -1616,7 +1629,7 @@ impl<'a> SentenceSession<'a> {
             {
                 return;
             }
-            prediction.text = row.word.to_string();
+            context::preview::adopt(&self.decoder.index, prediction, row, &rows[1..]);
             prediction.pinyin = row.canonical_pinyin.to_string();
         }
     }
