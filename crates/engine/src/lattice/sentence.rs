@@ -329,7 +329,7 @@ impl SentenceIndex {
     }
 
     /// 在移动端的多条纠错读音之间，用编辑分布和字序复核近分路径。
-    /// 需要启用字序表的读音评分。保留合法原拼和强偏触的优先级。
+    /// 需要启用字序表的读音评分。整词和强偏触受保护。原拼仅复核句中孤立元音。
     pub fn with_mobile_recall(mut self) -> Self {
         self.mobile_recall = true;
         self
@@ -665,6 +665,8 @@ pub struct Prediction {
     pub pinyin: String,
     pub edits: usize,
     pub changes: Vec<Change>,
+    /// 原拼在句中多切出一个独立元音，移动端复核选择了少一个字的纠错路径。
+    pub repaired_fragment: bool,
 }
 
 impl<'a> SentenceDecoder<'a> {
@@ -1341,6 +1343,14 @@ impl<'a> SentenceDecoder<'a> {
                 }
             }
         }
+        if self.index.mobile_recall && literal && !protect && edits == 0 && end >= 9 {
+            if let Some((count, candidate)) = self.repair_fragment(end, path) {
+                if let Some(mut result) = self.prediction(count, candidate) {
+                    result.repaired_fragment = true;
+                    return Some(result);
+                }
+            }
+        }
         self.prediction(edits, path)
     }
 
@@ -1375,6 +1385,7 @@ impl<'a> SentenceDecoder<'a> {
             pinyin: syllables.join("'"),
             edits,
             changes,
+            repaired_fragment: false,
         })
     }
 }
@@ -1511,6 +1522,15 @@ impl<'a> SentenceSession<'a> {
     fn refresh(&mut self) {
         self.snapshot = None;
         self.result = self.decoder.best();
+        // 局部修复依赖前后原字不变。完整词图、已算好的末键预测与后台同音词
+        // 都不得再改写这一次的结果。释放语义线程之后也走同一条路径。
+        if self.result.as_ref().is_some_and(|p| p.repaired_fragment) {
+            self.pending = None;
+            self.revision = None;
+            self.prefix = None;
+            self.invalidate_boundaries();
+            return;
+        }
         if !self.contextual && self.advance.is_some() {
             let hit = self.promote();
             self.advance = None;

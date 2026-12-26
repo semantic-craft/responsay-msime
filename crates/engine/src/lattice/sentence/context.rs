@@ -1289,6 +1289,7 @@ mod tests {
             pinyin: "wo'xi'huan'ni".into(),
             edits: 2,
             changes: vec![Change::Replace(0, b'w'), Change::Skip(8)],
+            repaired_fragment: false,
         };
         assert!(prefix.matches(&next));
         next.changes[1] = Change::Swap(7);
