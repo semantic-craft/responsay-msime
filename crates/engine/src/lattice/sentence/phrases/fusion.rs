@@ -224,11 +224,13 @@ mod tests {
             dir.path(),
             &[
                 ("ren'fu", "人夫", 10_000),
-                ("o", "哦", 1_000),
-                ("a", "阿", 1_000),
+                ("o", "哦", 100_000),
+                ("a", "阿", 100_000),
                 ("mei'shi", "没事", 100_000),
             ],
         );
+        crate::lattice::ngram::tests::pair_table(dir.path(), crate::assets::BIGRAM_TABLE, &[]);
+        crate::lattice::ngram::tests::triple_table(dir.path(), crate::assets::TRIGRAM_TABLE, &[]);
         let data = SentenceIndex::load(dir.path()).unwrap();
         for (input, len, position) in [
             ("renfuomeishi", 5, Some(2)),
