@@ -1,5 +1,7 @@
 //! 只读的字序与句界统计。按完整键精确比较，同一散列桶内的词不能互相借分。
 //! 所有分数已在构建时平滑并量化。输入时只增加末字引入的 1–4 字窗口。
+mod recall;
+
 use super::{
     asset::{decode_hex_32, open_verified_mmap},
     SentenceDecoder, SentenceIndex, MAX_EDITS, WIDTH,
@@ -345,12 +347,7 @@ impl SentenceDecoder<'_> {
 
     // 只比较已入束、没有可信原拼和明显偏触的近分读音。每档最多两条。
     // 不生成新候选，字序缓存按列复用。差距不够就保留原先的判断。
-    pub(super) fn review_alignment(
-        &self,
-        table: &Table,
-        end: usize,
-        slot: usize,
-    ) -> Option<(usize, &super::PathEnd)> {
+    pub(super) fn review_alignment(&self, table: &Table, end: usize, slot: usize) -> Option<usize> {
         let column = &self.columns[end];
         let incumbent = &column[slot / WIDTH][slot % WIDTH];
         let floor = incumbent.score + incumbent.adjustment - 8.;
@@ -369,13 +366,13 @@ impl SentenceDecoder<'_> {
                 let value = self.alignment_score(table, end, id)?;
                 if value > threshold {
                     best = Some(value);
-                    winner = Some((edits, p));
+                    winner = Some(id);
                 } else {
                     best = Some(threshold);
                 }
             }
         }
-        winner
+        Some(winner.unwrap_or(slot))
     }
 
     fn alignment_score(&self, table: &Table, end: usize, slot: usize) -> Option<f32> {

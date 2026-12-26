@@ -111,6 +111,7 @@ pub struct SentenceIndex {
     lookahead: bool,
     stream: bool,
     predict_path: bool,
+    mobile_recall: bool,
     capture: bool,
     structural: bool,
     gaps: Option<gaps::GapIndex>,
@@ -327,6 +328,13 @@ impl SentenceIndex {
         self
     }
 
+    /// 在移动端的多条纠错读音之间，用编辑分布和字序复核近分路径。
+    /// 需要启用字序表的读音评分。保留合法原拼和强偏触的优先级。
+    pub fn with_mobile_recall(mut self) -> Self {
+        self.mobile_recall = true;
+        self
+    }
+
     /// 仅用于诊断匿名逐键回放。复制即时可选项本身有成本，不和正式测速混用。
     pub fn with_pool_trace(mut self) -> Self {
         self.capture = true;
@@ -466,6 +474,7 @@ impl SentenceIndex {
             lookahead: false,
             stream: false,
             predict_path: false,
+            mobile_recall: false,
             capture: false,
             structural: false,
             gaps,
@@ -1312,13 +1321,30 @@ impl<'a> SentenceDecoder<'a> {
                     used * WIDTH + i
                 });
             }
-            if let Some(choice) = review
+            if let Some(baseline) = review
                 .filter(|_| edge == 0)
                 .and_then(|id| self.review_alignment(table, end, id))
             {
-                (edits, path) = choice;
+                (edits, path) = (
+                    baseline / WIDTH,
+                    &column[baseline / WIDTH][baseline % WIDTH],
+                );
+                if self.index.mobile_recall && edits == MAX_EDITS {
+                    if let Some(id) = self.review_mobile(table, end, baseline) {
+                        // 新路径也必须通过禁词检查。失败时仍可展示原来的合法结果。
+                        if let Some(result) =
+                            self.prediction(id / WIDTH, &column[id / WIDTH][id % WIDTH])
+                        {
+                            return Some(result);
+                        }
+                    }
+                }
             }
         }
+        self.prediction(edits, path)
+    }
+
+    fn prediction<'b>(&'b self, edits: usize, mut path: &'b PathEnd) -> Option<Prediction> {
         let mut changes = Vec::with_capacity(edits);
         let mut words = Vec::new();
         let mut syllables = Vec::new();
