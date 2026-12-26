@@ -6,6 +6,7 @@
 #import "VoiceWaveOverlay.h"
 #import "VoiceTextCommit.h"
 #import "../core/ChineseTextConversion.h"
+#import "../core/MacOSAccessibilityOverride.h"
 #import "../core/SharedVoicePreferences.h"
 #import "../settings/RuntimeOptions.h"
 #import "../input/ToggleHotkeys.h"
@@ -161,6 +162,7 @@ BOOL MSIMEHandleGlobalVoiceBootstrap(int argc, const char *argv[], int *exitCode
     BOOL _reloadPending;
     BOOL _enabled;
     BOOL _permissionAsked;
+    msime::mac::AccessibilityTrustState _lastUntrustedState;
     BOOL _holding;
     BOOL _armed;
     BOOL _spaceDown;
@@ -242,7 +244,15 @@ BOOL MSIMEHandleGlobalVoiceBootstrap(int argc, const char *argv[], int *exitCode
     if (!_failure) _failure = [MSIMEVoiceWaveOverlay new];
     [_failure showFailure:MSIMEVoiceFailureSession detail:detail];
 }
-- (BOOL)accessibilityTrusted { return AXIsProcessTrustedWithOptions(nullptr); }
+- (msime::mac::AccessibilityTrustState)accessibilityTrustState {
+    return msime::mac::QueryAccessibilityTrustState();
+}
+- (BOOL)accessibilityTrusted {
+    return [self accessibilityTrustState] == msime::mac::AccessibilityTrustState::Granted;
+}
+- (void)requestAccessibilityPermission {
+    msime::mac::RequestGlobalAccessibilityOverridePrompt();
+}
 - (BOOL)keyboardListenerAvailable { return _tap && CFMachPortIsValid(_tap); }
 - (NSUserDefaults *)backgroundDefaults { return NSUserDefaults.standardUserDefaults; }
 - (NSString *)backgroundRevision { return MSIMEGlobalVoiceBackgroundRevision(NSBundle.mainBundle); }
@@ -368,15 +378,30 @@ BOOL MSIMEHandleGlobalVoiceBootstrap(int argc, const char *argv[], int *exitCode
         _serviceErrorShown = YES;
         [self showFailure:@"后台语音尚未获准。请在系统设置的「通用 > 登录项与扩展」允许水杉后台运行。"];
     }
-    if (!enabled) { [_hotkeyConflicts removeAllObjects]; _permissionAsked = NO; _serviceErrorShown = NO; _listenerErrorShown = NO; _keysDown = 0; return; }
+    if (!enabled) { [_hotkeyConflicts removeAllObjects]; _permissionAsked = NO; _lastUntrustedState = msime::mac::AccessibilityTrustState::Denied; _serviceErrorShown = NO; _listenerErrorShown = NO; _keysDown = 0; return; }
     // 注册失败、更新正在迁移或用户撤销后台批准时，全局入口都必须关闭；局部 IMK 快捷键继续可用。
     if (_backgroundRegistration.busy || serviceError || service.status != SMAppServiceStatusEnabled) return;
     _serviceErrorShown = NO;
     if (!_trusted) {
-        if (!_permissionAsked) {
+        const auto trustState = [self accessibilityTrustState];
+        if (!_permissionAsked || trustState != _lastUntrustedState) {
             _permissionAsked = YES;
-            AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES});
-            [self showFailure:@"跨输入法语音需要辅助功能权限。请在系统设置中允许水杉输入法，授权后会自动重试。"];
+            _lastUntrustedState = trustState;
+            NSString *paneTitle = msime::mac::ResolveAccessibilityPaneTitle(
+                msime::mac::CurrentMacOSVersion(), @[@"zh-Hans"]);
+            if (trustState == msime::mac::AccessibilityTrustState::NeedsRestart) {
+                [self showFailure:@"跨输入法语音权限已开启，请切换一次输入法或重新登录以刷新事件监听通道。"];
+            } else if (trustState == msime::mac::AccessibilityTrustState::Limited) {
+                [self requestAccessibilityPermission];
+                [self showFailure:[NSString stringWithFormat:
+                    @"当前仅获部分单应用权限。请在系统设置「%@」中将水杉输入法升级为「覆盖系统保护」，授权后会自动重试。",
+                    paneTitle]];
+            } else {
+                [self requestAccessibilityPermission];
+                [self showFailure:[NSString stringWithFormat:
+                    @"跨输入法语音需要系统授权。请在系统设置「%@」中允许水杉输入法，授权后会自动重试。",
+                    paneTitle]];
+            }
         }
         return;
     }

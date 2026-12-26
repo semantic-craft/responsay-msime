@@ -11,6 +11,7 @@
 #import "../settings/RuntimeOptionsRefresh.h"
 #import "../settings/AppearancePreferences.h"
 #import "../core/FloatingToolbarPanel.h"
+#import "../core/MacOSAccessibilityOverride.h"
 #import "../core/UsageReporting.h"
 #import "../core/ProcessExitGuard.h"
 #import "../core/UpdateController.h"
@@ -77,6 +78,8 @@ static BOOL MSIMEScreenIsLocked(void) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        int permProbeExit = 0;
+        if (msime::mac::HandleMacOSPermProbeCLI(argc, argv, &permProbeExit)) return permProbeExit;
         int bootstrapExit = 0;
         if (MSIMEHandleGlobalVoiceBootstrap(argc, argv, &bootstrapExit)) return bootstrapExit;
         if (MSIMEShouldRegisterInputSource(argc, argv)) {

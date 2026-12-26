@@ -1,6 +1,7 @@
 #pragma once
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import "MacOSAccessibilityOverride.h"
 #include <initializer_list>
 
 namespace msime::mac {
@@ -35,7 +36,7 @@ inline uint64_t EditableShiftMouseEvents() {
 
 // 只查元数据，不读文本或选区，也不在按键路径请求权限。未知实现保守拒绝。
 inline EditableShiftFocus CaptureEditableShiftFocus(NSString *clientBundle) {
-    if (!clientBundle.length || !AXIsProcessTrusted() || EditableShiftMouseButtonHeld()) return {};
+    if (!clientBundle.length || !IsTargetBundleAccessibilityTrusted(clientBundle) || EditableShiftMouseButtonHeld()) return {};
     const uint64_t mouseEvents = EditableShiftMouseEvents();
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (front.processIdentifier <= 0 || ![front.bundleIdentifier isEqual:clientBundle]) return {};
@@ -69,7 +70,7 @@ inline EditableShiftFocus CaptureEditableShiftFocus(NSString *clientBundle) {
     Boolean writable = false;
     if (AXUIElementIsAttributeSettable(focus, kAXValueAttribute, &writable) != kAXErrorSuccess || !writable)
         return {};
-    if (EditableShiftMouseButtonHeld() || mouseEvents != EditableShiftMouseEvents() || !AXIsProcessTrusted() ||
+    if (EditableShiftMouseButtonHeld() || mouseEvents != EditableShiftMouseEvents() || !IsTargetBundleAccessibilityTrusted(clientBundle) ||
         NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != front.processIdentifier) return {};
     return {front.processIdentifier, element, mouseEvents};
 }
