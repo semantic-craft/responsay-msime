@@ -176,7 +176,7 @@ impl EnglishDictionary {
         self.mmap.is_some() || self.extra_mmap.is_some()
     }
 
-    fn merged_rows(&self, prefix: &str, limit: usize) -> Option<Vec<PrefixRow>> {
+    fn merged_rows(&self, prefix: &str, limit: usize, exact: bool) -> Option<Vec<PrefixRow>> {
         if !self.has_mmap() && !self.overlay.has_english() {
             return None;
         }
@@ -190,10 +190,16 @@ impl EnglishDictionary {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
         };
+        // 完整拼写只需要同词各显示形式，不能为每个混输切分收集并排序整个前缀桶。
+        let lookup = |store: &Arc<MmapEnglishStore>| {
+            if exact {
+                store.exact(prefix)
+            } else {
+                store.prefix(prefix)
+            }
+        };
         let mut rows = if self.has_mmap() {
-            self.mmap
-                .as_ref()
-                .map_or_else(Vec::new, |mmap| mmap.prefix(prefix))
+            self.mmap.as_ref().map_or_else(Vec::new, lookup)
         } else {
             let mut base = Vec::new();
             if let Some(connection) = &self.connection {
@@ -222,7 +228,7 @@ impl EnglishDictionary {
         };
         let mut layered = false;
         if let Some(extra) = &self.extra_mmap {
-            let extra = extra.prefix(prefix);
+            let extra = lookup(extra);
             layered = !extra.is_empty();
             if layered {
                 rows.extend(extra);
@@ -238,7 +244,13 @@ impl EnglishDictionary {
             english
                 .upserts
                 .iter()
-                .filter(|r| r.word.starts_with(prefix))
+                .filter(|r| {
+                    if exact {
+                        r.word == prefix
+                    } else {
+                        r.word.starts_with(prefix)
+                    }
+                })
                 .map(|r| (r.word.clone(), r.display.clone(), r.weight)),
         );
         rows.sort_by(order);
@@ -287,7 +299,7 @@ impl EnglishDictionary {
     ) -> Option<(String, i64)> {
         if let Some(rows) = self
             .has_mmap()
-            .then(|| self.merged_rows(word, usize::MAX))
+            .then(|| self.merged_rows(word, usize::MAX, super::fast_space_enabled()))
             .flatten()
         {
             return rows
@@ -337,7 +349,7 @@ impl EnglishDictionary {
             return;
         }
         let source = CandidateSource::EnglishDictionary;
-        if let Some(rows) = self.merged_rows(prefix, limit) {
+        if let Some(rows) = self.merged_rows(prefix, limit, false) {
             candidates.clear();
             candidates.extend(
                 rows.into_iter()

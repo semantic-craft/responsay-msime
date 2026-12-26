@@ -11,6 +11,13 @@ mod mmap_cache;
 #[cfg(test)]
 pub(crate) mod mmap_tests;
 
+/// 移动端引擎使用同一个诊断开关复测末键到上屏的原路径。精确查询按调用读取，
+/// 整句历史缓存按会话创建时读取，既不常驻缓存环境变量，也不在按键中重分配。
+pub(crate) fn fast_space_enabled() -> bool {
+    cfg!(any(test, feature = "sentence-prototype"))
+        && std::env::var_os("RESPONSAY_NO_FAST_SPACE").as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
 pub(crate) fn extra_mmap_path(
     directory: &std::path::Path,
     database: &str,

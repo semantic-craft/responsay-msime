@@ -280,6 +280,52 @@ fn mmap_predictions_reject_non_han_overlay_suffixes() {
         sqlite.query_next_words("你", "ni", 16)
     );
 }
+#[test]
+fn exact_mmap_rows_match_filtered_prefix_for_all_display_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("english.mmap");
+    std::fs::write(
+        &path,
+        english_rows_image(&[
+            ("a", "A", 1),
+            ("ha", "Ha", 2),
+            ("he", "He", 1),
+            ("hello", "hello", 20),
+            ("hello", "HELLO", 20),
+            ("hello", "Hello", 10),
+            ("helloworld", "HelloWorld", 999),
+            ("help", "Help", i64::MAX as u64),
+            ("z", "Z", 1),
+        ]),
+    )
+    .unwrap();
+    let store = MmapEnglishStore::open(&path).unwrap();
+    store.verify_integrity().unwrap();
+    for word in [
+        "a",
+        "ha",
+        "he",
+        "hel",
+        "hello",
+        "hellow",
+        "helloworld",
+        "help",
+        "hep",
+        "z",
+        "zz",
+        "",
+        "A",
+        "中",
+    ] {
+        let expected: Vec<_> = store
+            .prefix(word)
+            .into_iter()
+            .filter(|r| r.0 == word)
+            .collect();
+        assert_eq!(store.exact(word), expected, "{word}");
+    }
+}
+
 pub(super) fn english_image() -> Vec<u8> {
     english_image_with_weight(100)
 }

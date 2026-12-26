@@ -1,5 +1,6 @@
 //! 只读的字序与句界统计。按完整键精确比较，同一散列桶内的词不能互相借分。
 //! 所有分数已在构建时平滑并量化。输入时只增加末字引入的 1–4 字窗口。
+mod distill;
 mod fusion;
 mod recall;
 
@@ -42,6 +43,63 @@ impl SentenceIndex {
             hanzi,
         });
         Ok(self)
+    }
+}
+
+// 只遍历覆盖变字的 1–4 字窗口。增量词频差和移动端精排共用同一套字界。
+struct Difference {
+    left: [u16; super::MAX_SENTENCE_CHARS],
+    right: [u16; super::MAX_SENTENCE_CHARS],
+    len: usize,
+    changed: u64,
+}
+
+impl Difference {
+    fn new(head: &str, other: &str, limit: u32) -> Option<Self> {
+        if head.len() != other.len() || head.len() > super::MAX_SENTENCE_BYTES {
+            return None;
+        }
+        let len = head.len() / 3;
+        let mut left = [0u16; super::MAX_SENTENCE_CHARS];
+        let mut right = left;
+        let mut changed = 0u64;
+        for (i, (x, y)) in head.chars().zip(other.chars()).enumerate() {
+            if !('一'..='\u{9fff}').contains(&x) || !('一'..='\u{9fff}').contains(&y) || i >= len
+            {
+                return None;
+            }
+            left[i] = x as u16;
+            right[i] = y as u16;
+            if x != y {
+                changed |= 1u64 << i;
+            }
+        }
+        if changed == 0 || changed.count_ones() > limit {
+            return None;
+        }
+        Some(Self {
+            left,
+            right,
+            len,
+            changed,
+        })
+    }
+
+    fn visit(&self, table: &Table, mut add: impl FnMut(usize, usize, [u32; 2])) {
+        let changed = self.changed;
+        let mut starts = changed | (changed >> 1) | (changed >> 2) | (changed >> 3);
+        while starts != 0 {
+            let i = starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            let (mut a, mut b) = (0, 0);
+            for j in i..self.len.min(i + 4) {
+                a |= u64::from(self.left[j] - 0x4dff) << (15 * (j - i));
+                b |= u64::from(self.right[j] - 0x4dff) << (15 * (j - i));
+                if a != b {
+                    add(i, j, [table.get(a), table.get(b)]);
+                }
+            }
+        }
     }
 }
 
@@ -461,52 +519,21 @@ impl Table {
     }
 
     pub(super) fn delta_up_to(&self, head: &str, other: &str, max_changed: u32) -> Option<f32> {
-        if head.len() != other.len() || head.len() > super::MAX_SENTENCE_BYTES {
-            return None;
-        }
-        let n = head.len() / 3;
-        let mut left = [0u64; super::MAX_SENTENCE_CHARS];
-        let mut right = [0u64; super::MAX_SENTENCE_CHARS];
-        let mut changed = 0u64;
-        for (i, (x, y)) in head.chars().zip(other.chars()).enumerate() {
-            if !('一'..='\u{9fff}').contains(&x) || !('一'..='\u{9fff}').contains(&y) || i >= n {
-                return None;
-            }
-            left[i] = x as u64 - 0x4dff;
-            right[i] = y as u64 - 0x4dff;
-            if x != y {
-                changed |= 1u64 << i;
-            }
-        }
-        if changed == 0 || changed.count_ones() > max_changed {
-            return None;
-        }
+        let pair = Difference::new(head, other, max_changed)?;
         let mut delta = 0i32;
-        let mut starts = changed | (changed >> 1) | (changed >> 2) | (changed >> 3);
-        while starts != 0 {
-            let i = starts.trailing_zeros() as usize;
-            starts &= starts - 1;
-            let (mut a, mut b) = (0, 0);
-            for j in i..n.min(i + 4) {
-                a |= left[j] << (15 * (j - i));
-                b |= right[j] << (15 * (j - i));
-                if a == b {
-                    continue;
+        pair.visit(self, |i, j, [a, b]| {
+            let score = |w: u32| {
+                let mut v = i32::from((w >> 12) as i8);
+                if i == 0 {
+                    v += i32::from(((w >> 4) as i8) >> 2) * 2;
                 }
-                let score = |key| {
-                    let w = self.get(key);
-                    let mut v = i32::from((w >> 12) as i8);
-                    if i == 0 {
-                        v += i32::from(((w >> 4) as i8) >> 2) * 2
-                    }
-                    if j + 1 == n {
-                        v += i32::from(((w << 2) as i8) >> 2) * 2
-                    }
-                    v
-                };
-                delta += score(b) - score(a);
-            }
-        }
+                if j + 1 == pair.len {
+                    v += i32::from(((w << 2) as i8) >> 2) * 2;
+                }
+                v
+            };
+            delta += score(b) - score(a);
+        });
         Some(delta as f32 / 8.)
     }
 

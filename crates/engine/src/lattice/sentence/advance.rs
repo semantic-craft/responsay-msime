@@ -39,6 +39,7 @@ pub(super) struct Forecast {
     pub reading: String,
     pub boundary: Arc<Boundary>,
     pub winner: String,
+    pub distilled: bool,
     pub original: String,
     pub start: usize,
     pub snapshot: Option<super::context::Snapshot>,
@@ -397,11 +398,15 @@ impl SentenceSession<'_> {
                     .take(f.boundary.ahead)
                     .eq(self.decoder.keys[f.start..].iter().rev().map(|p| p.key))
             {
-                hit = Some((std::mem::take(&mut f.winner), f.snapshot.take()));
+                hit = Some((
+                    std::mem::take(&mut f.winner),
+                    f.distilled,
+                    f.snapshot.take(),
+                ));
             }
             false
         });
-        let (Some((winner, snapshot)), Some(p)) = (hit, &mut self.result) else {
+        let (Some((winner, distilled, snapshot)), Some(p)) = (hit, &mut self.result) else {
             return false;
         };
         state.used = true;
@@ -410,6 +415,7 @@ impl SentenceSession<'_> {
         self.prefix = None;
         self.snapshot = snapshot;
         p.text = winner;
+        p.distilled_homophone = distilled;
         true
     }
 

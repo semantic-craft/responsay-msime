@@ -168,6 +168,16 @@ impl ContextWorker {
                         if slot.ready.is_none() && slot.next.is_none() {
                             output_flag.clear_if_set();
                         }
+                        // 模型回调可能自行等待并消耗唤醒许可。用已持有的邮箱锁复核，
+                        // 避免断连、再次重置或新任务到达后仍然停驻。
+                        if pending.is_none()
+                            && snapshot.as_deref().is_some_and(|i| i.mobile_recall)
+                            && (control.stop.load(Ordering::Acquire)
+                                || control.reset.load(Ordering::Acquire)
+                                || slot.pending.is_some())
+                        {
+                            continue;
+                        }
                     }
                     let Some(mut work) = pending else {
                         burst = false;
@@ -232,11 +242,11 @@ impl ContextWorker {
                         if request.current() {
                             let mut publish = |forecasts: Vec<Forecast>| {
                                 if !forecasts.is_empty()
-                                    && request.alive()
+                                    && request.current()
                                     && !control.stop.load(Ordering::Acquire)
                                 {
                                     let mut slot = control.mailbox.lock().unwrap();
-                                    if slot.pending.is_none() && request.alive() {
+                                    if slot.pending.is_none() && request.current() {
                                         slot.next = Some((request.revision.clone(), forecasts));
                                         output_flag.any.store(true, Ordering::Release);
                                         stats.batches_ready += 1;
@@ -389,7 +399,7 @@ fn deliver(
     if !live() || !job.current() {
         return false;
     }
-    job.prepare(stream);
+    job.prepare_current(stream);
     if !live() || !job.current() {
         return false;
     }
@@ -409,5 +419,56 @@ fn deliver(
 impl Drop for ContextWorker {
     fn drop(&mut self) {
         self.signal_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lattice::sentence::tests::index;
+
+    #[test]
+    fn mobile_reset_releases_worker_after_blocked_callback() {
+        use std::sync::mpsc;
+        struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl CandidateScorer for Blocked {
+            fn context_length(&self) -> usize {
+                64
+            }
+            fn context_changed(&mut self, _: &str) {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            fn log_probabilities(&mut self, _: &str, words: &[&str]) -> Vec<f32> {
+                vec![0.; words.len()]
+            }
+        }
+        let data = Arc::new(
+            index()
+                .with_history()
+                .with_compact_caches()
+                .with_mobile_recall(),
+        );
+        let (start, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker =
+            ContextWorker::incremental(Box::new(Blocked(start, wait)), data.clone()).unwrap();
+        let shared = Arc::downgrade(&worker.shared);
+        let mut session = SentenceSession::shared(data, Some(&worker)).unwrap();
+        worker.reset(&mut session);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        for key in b"woshilai" {
+            assert!(session.push(*key, None));
+        }
+        worker.reset(&mut session);
+        assert!(session.raw().is_empty() && session.best().is_none());
+        // 断连不得等待模型回调，也不能把旧数据留给下一会话。
+        drop(worker);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.strong_count() != 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
     }
 }

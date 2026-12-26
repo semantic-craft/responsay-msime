@@ -216,6 +216,11 @@ fn layered_english_prefix_exact_keypad_and_overlay() {
         ]
     );
     assert_eq!(dict.query_exact("hello").unwrap().word, "Hello");
+    assert!(dict.query_exact("hel").is_none());
+    assert_eq!(
+        dict.best_exact_row_filtered("hello", |d| d == "hello"),
+        Some(("hello".into(), 130))
+    );
     let keypad = || {
         let mut items = Vec::new();
         dict.append_keypad_prefix("he", "hel*", 4, 1, &mut items, 1);
@@ -240,6 +245,9 @@ fn layered_english_prefix_exact_keypad_and_overlay() {
     overlay.replace(data);
     assert_eq!(query(), [("help".into(), 90), ("hello".into(), 1)]);
     assert_eq!(dict.query_exact("hello").unwrap().weight, 1);
+    assert!(dict
+        .best_exact_row_filtered("hello", |d| d == "Hello")
+        .is_none());
     assert_eq!(keypad(), "help");
 }
 
