@@ -127,3 +127,39 @@ fn stage_two_cancellation_returns_within_half_a_millisecond() {
     worker.join().unwrap();
     println!("STAGE2_CANCEL_MAX_US={}", maximum.as_secs_f64() * 1e6);
 }
+
+#[cfg(feature = "sentence-prototype")]
+#[test]
+fn sentence_hosts_recognize_a_real_user_overlay_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::dictionary::mmap_tests::fixture(dir.path());
+    let mut options = SessionOptions::new(crate::RuntimePaths {
+        resources: dir.path().into(),
+        dictionaries: dir.path().into(),
+        user_data: dir.path().join("user"),
+        cache: dir.path().join("cache"),
+    });
+    options.learning = false;
+    options.enabled_schemes = crate::SchemeSet::of(&[SchemeType::Quanpin]);
+    let mut session = Session::new(options).unwrap();
+    session.set_user_overlay_json(r#"{"version":1,"entries":[{"dictionary":"pinyin","key":"ni'hao","value":"泥嚎测试","operation":"upsert","weight":999999999}]}"#).unwrap();
+    for b in b"nihao" {
+        session.character(*b, false);
+    }
+    let snapshot = session.display_snapshot();
+    assert_eq!(snapshot.candidates[0].word.as_str(), "泥嚎测试");
+    assert_eq!(snapshot.candidates[0].source, CandidateSource::UserDatabase);
+    assert_eq!(snapshot.candidate_sources[0], CandidateSource::UserDatabase);
+    session
+        .set_user_overlay_json(r#"{"version":1,"entries":[]}"#)
+        .unwrap();
+    let cleared = session.display_snapshot();
+    assert!(!cleared
+        .candidates
+        .iter()
+        .any(|r| r.word.as_str() == "泥嚎测试"));
+    assert_ne!(
+        cleared.candidate_sources.first(),
+        Some(&CandidateSource::UserDatabase)
+    );
+}

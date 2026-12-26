@@ -1347,6 +1347,28 @@ impl Session {
         }
         let input = &self.input;
         let mut candidates = input.candidates().to_vec();
+        // 全拼合并词库后 DictRow 不再带来源。仅在启用整句解码且加载了
+        // 个人拼音词表时，恢复首行来源。按候选自身的音节判断，也覆盖部分命中。
+        #[cfg(feature = "sentence-prototype")]
+        if input.scheme() == SchemeType::Quanpin && self.overlay.has_pinyin() {
+            if let Some(row) = candidates
+                .first_mut()
+                .filter(|r| r.source == CandidateSource::Database)
+            {
+                let key = row.canonical_pinyin.as_str();
+                if let Some((table, _)) = crate::dictionary::overlay::pinyin_table_and_jp(key) {
+                    if self
+                        .overlay
+                        .read()
+                        .pinyin
+                        .get(&table)
+                        .is_some_and(|t| t.has_upsert(key, &row.word))
+                    {
+                        row.source = CandidateSource::UserDatabase;
+                    }
+                }
+            }
+        }
         for item in &mut candidates {
             input.apply_english_word_case(item.source, &mut item.word);
         }
