@@ -403,6 +403,31 @@ impl ContextWorker {
         result.is_some_and(|result| session.apply(result))
     }
 
+    /// 前台查词期间已经送评。首次展示只取能改变首选或可继承前缀的普通结果。
+    /// 保留中性结果和完整复核供宿主落定，下一键的预测仍在真正追加前读取。
+    pub fn poll_changed(&self, session: &mut SentenceSession<'_>) -> bool {
+        if !self.shared.has_output.ready.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(displayed) = session.best() else {
+            return false;
+        };
+        let Ok(mut slot) = self.shared.control.mailbox.try_lock() else {
+            return false;
+        };
+        let Some(result) = slot.ready.take_if(|r| !r.leaves_unchanged(&displayed.text)) else {
+            return false;
+        };
+        if slot.settled.is_none() {
+            self.shared.has_output.ready.store(false, Ordering::Release);
+            if slot.next.is_none() {
+                self.shared.has_output.any.store(false, Ordering::Release);
+            }
+        }
+        drop(slot);
+        session.apply(result)
+    }
+
     /// 空格提交快路径：仅当当前键的整句重排结果已就绪时才取锁消费，绝不在空格上搬运或析构下一键预测批次。
     #[inline]
     pub fn poll_ready(&self, session: &mut SentenceSession<'_>) -> bool {
@@ -509,6 +534,73 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn display_poll_preserves_neutral_answers_and_defers_settlement_to_the_host() {
+        let _scope = WORKER_TEST.lock().unwrap();
+        use crate::lattice::sentence::tests::PrefixModel;
+        let index = index().with_history();
+        let target = "我市来";
+        let worker = ContextWorker::start(Box::new(PrefixModel { calls: 0, target })).unwrap();
+        for slot_kind in ["neutral", "changed", "settled", "cancelled"] {
+            let mut session = SentenceSession::contextual(&index);
+            for &key in b"woshilai" {
+                assert!(session.push(key, None));
+            }
+            let old = session.best().unwrap().text.clone();
+            assert_ne!(old, target);
+            let neutral = slot_kind == "neutral";
+            let mut model = PrefixModel {
+                calls: 0,
+                target: if neutral { "" } else { target },
+            };
+            let result = session.take_job().unwrap().score(&mut model).unwrap();
+            assert_eq!(result.leaves_unchanged(&old), neutral);
+            {
+                let mut slot = worker.shared.control.mailbox.lock().unwrap();
+                if slot_kind == "settled" {
+                    slot.settled = Some(result);
+                } else {
+                    slot.ready = Some(result);
+                }
+                // 模拟同一轮同时收到下一键预测。当前展示和落定都不能先消费它。
+                slot.next = Some((std::sync::Weak::new(), vec![]));
+                worker
+                    .shared
+                    .has_output
+                    .ready
+                    .store(true, Ordering::Release);
+                worker.shared.has_output.any.store(true, Ordering::Release);
+                assert!(!worker.poll_changed(&mut session));
+            }
+            if slot_kind == "cancelled" {
+                session.set_context("上文已经改变");
+            }
+            assert_eq!(worker.poll_changed(&mut session), slot_kind == "changed");
+            assert_eq!(
+                session.best().unwrap().text,
+                if slot_kind == "changed" { target } else { &old }
+            );
+            assert_eq!(
+                worker.poll_ready(&mut session),
+                neutral || slot_kind == "settled"
+            );
+            assert_eq!(
+                session.best().unwrap().text,
+                if neutral || slot_kind == "cancelled" {
+                    &old
+                } else {
+                    target
+                }
+            );
+            assert!(!worker.poll_ready(&mut session));
+            assert!(worker.shared.control.mailbox.lock().unwrap().next.is_some());
+            assert!(worker.shared.has_output.any.load(Ordering::Acquire));
+            assert!(!worker.poll(&mut session));
+            assert!(!worker.shared.has_output.any.load(Ordering::Acquire));
+        }
+        worker.shutdown().unwrap();
     }
 
     #[test]

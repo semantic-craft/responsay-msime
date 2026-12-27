@@ -3,7 +3,13 @@
 use super::super::{touches_anchored_phrase, ContextJob, SentenceIndex};
 use super::network;
 use crate::lattice::sentence::{colloc, phrases};
+use std::ffi::OsStr;
 use std::time::Instant;
+
+// 补查可以沿用原有整句评分。额外改选必须单独开启，显式关闭优先。
+fn decision_enabled(enable: Option<&OsStr>, disable: Option<&OsStr>) -> bool {
+    enable == Some(OsStr::new("1")) && disable != Some(OsStr::new("1"))
+}
 
 pub(in crate::lattice::sentence::context) struct Evidence {
     local: phrases::Table,
@@ -43,7 +49,10 @@ impl ContextJob {
             return None;
         }
         let ctx = self.check.as_ref()?;
-        if std::env::var_os("RESPONSAY_NO_LOCAL_DECISION").as_deref() == Some("1".as_ref()) {
+        if !decision_enabled(
+            std::env::var_os("RESPONSAY_ENABLE_LOCAL_DECISION").as_deref(),
+            std::env::var_os("RESPONSAY_NO_LOCAL_DECISION").as_deref(),
+        ) {
             return None;
         }
         let candidates = &self.choices[..values.len()];
@@ -135,4 +144,16 @@ impl ContextJob {
         }
         winner
     }
+}
+
+#[test]
+fn final_override_is_opt_in_and_the_disable_switch_wins() {
+    let on = Some(OsStr::new("1"));
+    let off = Some(OsStr::new("0"));
+    assert!(!decision_enabled(None, None));
+    assert!(!decision_enabled(off, None));
+    assert!(!decision_enabled(Some(OsStr::new("true")), None));
+    assert!(decision_enabled(on, None));
+    assert!(decision_enabled(on, off));
+    assert!(!decision_enabled(on, on));
 }
