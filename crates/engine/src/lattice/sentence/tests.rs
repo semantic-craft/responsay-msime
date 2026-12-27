@@ -680,6 +680,9 @@ pub(super) struct PrefixModel {
 }
 
 impl CandidateScorer for PrefixModel {
+    fn preview_log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+        self.log_probabilities(context, candidates)
+    }
     fn context_length(&self) -> usize {
         96
     }

@@ -9,9 +9,17 @@ use crate::dictionary::pinyin_mmap::MmapPinyinStore;
 use crate::lattice::ngram::NgramTable;
 use crate::ordering::{rerank_context, CandidateScorer};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub(super) const LOCAL_ROWS: usize = 6;
 const POOL: usize = 12;
+
+// 下一条热路径以刚完成的搜索耗时估计。再给整批排序预留两毫秒，
+// 从按键本来的预算中扣除，不延长截止时间，也不让空格等结果。
+fn rank_before_next(remaining: Duration, last_search: Duration) -> bool {
+    remaining.saturating_sub(last_search) <= Duration::from_millis(2)
+}
+
 struct Plan {
     reading: String,
     boundary: Arc<super::advance::Boundary>,
@@ -523,13 +531,24 @@ impl<'a> SentenceSession<'a> {
         plans: &mut [Plan],
         request: &super::advance::Request,
         model: &mut dyn CandidateScorer,
+        publish: impl FnMut(Vec<super::advance::Forecast>),
+    ) -> Vec<super::advance::Forecast> {
+        self.finish_with_budget(plans, request, model, publish, rank_before_next)
+    }
+
+    fn finish_with_budget(
+        &mut self,
+        plans: &mut [Plan],
+        request: &super::advance::Request,
+        model: &mut dyn CandidateScorer,
         mut publish: impl FnMut(Vec<super::advance::Forecast>),
+        rank_now: impl Fn(Duration, Duration) -> bool,
     ) -> Vec<super::advance::Forecast> {
         let mut completed = plans.len();
         if self.decoder.index.neural {
             // 一次最多五种单键或双键结尾。先算能复用前缀的读音，在第一条需要
             // 重走词图的读音前交付已有结果。全冷时仍立即做普通预测。
-            // 前后两批均包含全部读音，每个读音各自选词，输入线程只核验。
+            // 整批的每个读音各自选词，输入线程只核验。
             let stream = self.decoder.index.stream;
             let mut ready = 0;
             for i in 0..plans.len() {
@@ -547,6 +566,8 @@ impl<'a> SentenceSession<'a> {
                     ready += 1;
                 }
             }
+            // 只在确实有多条可复用路径的后台批次读取开关，整批使用同一策略。
+            let prioritize = ready > 1 && self.decoder.index.single_key_priority_enabled();
             completed = 0;
             for i in 0..plans.len() {
                 if !request.alive() {
@@ -563,7 +584,10 @@ impl<'a> SentenceSession<'a> {
                 plans[i].restore();
                 let Plan { reading, job, .. } = &mut plans[i];
                 let before_len = job.choices.len();
-                self.expand_semantic(job, reading, model, || request.current());
+                let priority = prioritize && i + 1 < ready;
+                let clock = (priority && request.deadline.is_some()).then(Instant::now);
+                let expanded = self.expand_semantic(job, reading, model, || request.current());
+                let elapsed = clock.map(|t| t.elapsed());
                 if !request.alive() {
                     return Vec::new();
                 }
@@ -571,6 +595,24 @@ impl<'a> SentenceSession<'a> {
                     break;
                 }
                 completed = i + 1;
+                if priority && expanded && request.current() {
+                    // 第一条已完成的单键先交付。即使后面的整批评分超时，
+                    // 当前按键也能拿到它。全冷或仅一条热路径已有早批。
+                    if completed == 1 && plans[0].boundary.ahead == 1 {
+                        let (first, rest) = plans.split_at(1);
+                        let batch = Self::rank_group(first, request, model, completed, rest);
+                        if !batch.is_empty() && request.current() {
+                            publish(batch);
+                        }
+                    }
+                    // 单键评分耗时计入已用预算，不计入下一次搜索的估算。
+                    // 搜索没做完的读音仍按早批交付，保留原有复核机会。
+                    if let (Some(deadline), Some(cost)) = (request.deadline, elapsed) {
+                        if rank_now(deadline.saturating_duration_since(Instant::now()), cost) {
+                            return Self::rank(plans, request, model, completed);
+                        }
+                    }
+                }
                 if stream
                     && completed > ready
                     && plans[i].boundary.ahead == 1
@@ -596,13 +638,27 @@ impl<'a> SentenceSession<'a> {
         model: &mut dyn CandidateScorer,
         completed: usize,
     ) -> Vec<super::advance::Forecast> {
+        Self::rank_group(plans, request, model, completed, &[])
+    }
+
+    fn rank_group(
+        plans: &[Plan],
+        request: &super::advance::Request,
+        model: &mut dyn CandidateScorer,
+        completed: usize,
+        remaining: &[Plan],
+    ) -> Vec<super::advance::Forecast> {
         // 同批的句子共用未改动的前缀，末字不同不需要重复执行前缀网络。
         let phrases: Vec<_> = plans
             .iter()
             .flat_map(|plan| plan.job.alternatives())
             .collect();
+        // 提前交付的读音与整批使用相同的上文窗口。只比较其他路径的
+        // 长度，尚未完成的候选不进入本次模型调用。
         let longest = phrases
             .iter()
+            .copied()
+            .chain(remaining.iter().flat_map(|p| p.job.alternatives()))
             .map(|p| p.chars().count())
             .max()
             .unwrap_or_default();
@@ -611,7 +667,11 @@ impl<'a> SentenceSession<'a> {
         if !request.current() {
             return Vec::new();
         }
-        let scores = model.log_probabilities(context, &phrases);
+        let scores = if remaining.is_empty() {
+            model.log_probabilities(context, &phrases)
+        } else {
+            model.preview_log_probabilities(context, &phrases)
+        };
         if scores.len() != phrases.len() || scores.iter().any(|v| !v.is_finite()) {
             return Vec::new();
         }
@@ -639,6 +699,7 @@ impl<'a> SentenceSession<'a> {
                 job.choice_margin(values, length, model.static_evidence_weight());
             forecasts.push(super::advance::Forecast {
                 early: i >= completed,
+                expanded: job.expanded,
                 confirmed: job.confirmation(values, length, leader, margin),
                 start: request.end,
                 snapshot: job.snapshot(stage),
@@ -1304,6 +1365,52 @@ mod tests {
     use super::super::{Change, Prediction};
     use super::{anchored_change, Prefix};
 
+    fn priority_suppressed() -> bool {
+        std::env::var("RESPONSAY_NO_SINGLE_KEY_PRIORITY").as_deref() == Ok("1")
+    }
+
+    fn example_plan(
+        data: &super::SentenceIndex,
+        boundary: &std::sync::Arc<super::super::advance::Boundary>,
+        raw: &str,
+    ) -> super::Plan {
+        let mut source = super::SentenceSession::contextual(data);
+        for b in raw.bytes() {
+            assert!(source.push(b, None));
+        }
+        let p = source.decoder.best().unwrap();
+        let job = super::ContextJob {
+            capture: true,
+            pairs: Vec::new(),
+            evidence: Vec::new(),
+            anchors: 0,
+            protected: 0,
+            literal: false,
+            expanded: false,
+            revision: std::sync::Arc::new(()),
+            preceding: std::sync::Arc::from(""),
+            choices: vec![super::Candidate {
+                bonus: 0.,
+                prior: 0.,
+                text: p.text.clone(),
+                synthetic: false,
+                previewed: false,
+                unchecked: None,
+            }],
+            store: data.store.clone(),
+            bigram: data.bigram.clone(),
+            pinyin: p.pinyin.clone(),
+        };
+        super::Plan {
+            reading: p.pinyin,
+            boundary: std::sync::Arc::clone(boundary),
+            original: p.text,
+            job,
+            preview: None,
+            displaced: None,
+        }
+    }
+
     #[test]
     fn mixed_forecasts_publish_finished_prefix_before_work_on_a_displaced_reading() {
         use super::super::tests::{ahead_session, index, PrefixModel};
@@ -1317,43 +1424,7 @@ mod tests {
         let mut request = s.request().unwrap();
         request.deadline = None;
         let boundary = request.alternatives()[0].1.clone();
-        let make = |raw: &str| {
-            let mut source = SentenceSession::contextual(&data);
-            for b in raw.bytes() {
-                assert!(source.push(b, None));
-            }
-            let p = source.decoder.best().unwrap();
-            let job = super::ContextJob {
-                capture: true,
-                pairs: Vec::new(),
-                evidence: Vec::new(),
-                anchors: 0,
-                protected: 0,
-                literal: false,
-                expanded: false,
-                revision: std::sync::Arc::new(()),
-                preceding: std::sync::Arc::from(""),
-                choices: vec![super::Candidate {
-                    bonus: 0.,
-                    prior: 0.,
-                    text: p.text.clone(),
-                    synthetic: false,
-                    previewed: false,
-                    unchecked: None,
-                }],
-                store: data.store.clone(),
-                bigram: data.bigram.clone(),
-                pinyin: p.pinyin.clone(),
-            };
-            super::Plan {
-                reading: p.pinyin,
-                boundary: boundary.clone(),
-                original: p.text,
-                job,
-                preview: None,
-                displaced: None,
-            }
-        };
+        let make = |raw: &str| example_plan(&data, &boundary, raw);
         let target = "我试明天来";
         let mut model = PrefixModel { calls: 0, target };
         let mut worker = SentenceSession::contextual(&data);
@@ -1377,6 +1448,370 @@ mod tests {
         });
         assert_eq!(published, 1);
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn rank_budget_keeps_time_for_scoring_at_the_boundary() {
+        use super::rank_before_next;
+        use std::time::Duration;
+        let cost = Duration::from_millis(5);
+        assert!(!rank_before_next(Duration::from_micros(7001), cost));
+        assert!(rank_before_next(Duration::from_millis(7), cost));
+        assert!(rank_before_next(Duration::from_micros(4999), cost));
+        assert!(rank_before_next(Duration::ZERO, cost));
+    }
+
+    #[test]
+    fn hot_forecasts_keep_the_first_complete_single_key_before_the_next_search() {
+        use super::super::tests::{ahead_session, index, PrefixModel};
+        use super::SentenceSession;
+        for (prioritize, typed) in [
+            (false, None),
+            (true, None),
+            (true, Some(b'i')),
+            (true, Some(b'o')),
+        ] {
+            let mut data = index()
+                .with_history()
+                .with_neural_search()
+                .with_streaming()
+                .with_pool_trace();
+            if prioritize {
+                data = data.with_single_key_priority();
+            }
+            let expected = prioritize && !priority_suppressed();
+            let mut s = ahead_session(&data);
+            let mut request = s.request().unwrap();
+            request.deadline = None;
+            let boundary = request.alternatives()[0].1.clone();
+            assert_eq!(boundary.ahead, 1);
+            let target = "我试明天来";
+            let mut model = PrefixModel { calls: 0, target };
+            let mut worker = SentenceSession::contextual(&data);
+            let mut plans = [
+                example_plan(&data, &boundary, "woshinungyianlai"),
+                example_plan(&data, &boundary, "woshimingtianwo"),
+            ];
+            plans[0].job.choices[0].text = "我市明天来".into();
+            let _ = worker
+                .beam
+                .search(&data, "wo'shi'ming'tian", "", &mut model, || true);
+            assert!(plans.iter().all(|p| !worker.beam.cold(&p.reading, "", 96)));
+            let mut batches = 0;
+            let rest = worker.finish_plans(&mut plans, &request, &mut model, |partial| {
+                batches += 1;
+                assert!(expected);
+                assert_eq!(partial.len(), 1);
+                assert_eq!(partial[0].winner, target);
+                assert!(!partial[0].early);
+                assert!(partial[0].expanded);
+                s.accept(&request.revision, partial);
+                if let Some(key) = typed {
+                    assert!(s.push(key, None));
+                    assert_eq!(s.advanced(), key == b'i');
+                    if key == b'i' {
+                        assert_eq!(s.best().unwrap().text, target);
+                    }
+                    assert!(!request.current());
+                }
+            });
+            assert_eq!(batches, usize::from(expected));
+            if typed.is_some() && expected {
+                assert!(rest.is_empty());
+            } else {
+                assert_eq!(rest.len(), 2);
+                assert_eq!(rest[0].winner, target);
+                assert_eq!(rest[1].reading, plans[1].reading);
+                s.accept(&request.revision, rest);
+                let key = typed.unwrap_or(b'i');
+                assert!(s.push(key, None));
+                assert_eq!(s.advanced(), key == b'i');
+                if key == b'i' {
+                    assert_eq!(s.best().unwrap().text, target);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_preview_preserves_the_complete_batch_and_input_ticket() {
+        use super::super::tests::{ahead_session, index, PrefixModel};
+        use super::{CandidateScorer, SentenceSession};
+
+        // 未提供隔离预览的后端仍能处理常规推理和整批评分。
+        struct SkipPreview(PrefixModel);
+        impl CandidateScorer for SkipPreview {
+            fn context_length(&self) -> usize {
+                self.0.context_length()
+            }
+            fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+                self.0.log_probabilities(context, candidates)
+            }
+        }
+        let data = index()
+            .with_history()
+            .with_neural_search()
+            .with_streaming()
+            .with_single_key_priority();
+        let mut s = ahead_session(&data);
+        let mut request = s.request().unwrap();
+        request.deadline = None;
+        let boundary = request.alternatives()[0].1.clone();
+        let mut plans = [
+            example_plan(&data, &boundary, "woshinungyianlai"),
+            example_plan(&data, &boundary, "woshimingtianwo"),
+        ];
+        plans[0].job.choices[0].text = "我市明天来".into();
+        let target = "我试明天来";
+        let mut model = SkipPreview(PrefixModel { calls: 0, target });
+        assert!(model.preview_log_probabilities("", &["预览"]).is_empty());
+        assert_eq!(model.0.calls, 0);
+        let mut worker = SentenceSession::contextual(&data);
+        let _ = worker
+            .beam
+            .search(&data, "wo'shi'ming'tian", "", &mut model, || true);
+        assert!(plans.iter().all(|p| !worker.beam.cold(&p.reading, "", 96)));
+        let rest = worker.finish_plans(&mut plans, &request, &mut model, |_| {
+            panic!("预览被拒绝时不能交付部分结果")
+        });
+        assert!(request.current());
+        assert_eq!(rest.len(), 2);
+        assert!(rest.iter().all(|f| !f.early));
+        assert_eq!(rest[0].winner, target);
+        assert_eq!(rest[1].reading, plans[1].reading);
+        s.accept(&request.revision, rest);
+        assert!(s.push(b'i', None));
+        assert!(s.advanced());
+        assert_eq!(s.best().unwrap().text, target);
+    }
+
+    #[test]
+    fn rejected_batch_does_not_erase_a_published_single_key() {
+        use super::super::tests::{ahead_session, index, PrefixModel};
+        use super::{CandidateScorer, SentenceSession};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RejectAfter<'a> {
+            published: &'a AtomicBool,
+            rejected: bool,
+            model: PrefixModel,
+        }
+        impl CandidateScorer for RejectAfter<'_> {
+            fn preview_log_probabilities(
+                &mut self,
+                context: &str,
+                candidates: &[&str],
+            ) -> Vec<f32> {
+                self.log_probabilities(context, candidates)
+            }
+            fn context_length(&self) -> usize {
+                self.model.context_length()
+            }
+            fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+                if self.published.load(Ordering::Relaxed) {
+                    self.rejected = true;
+                    return Vec::new();
+                }
+                self.model.log_probabilities(context, candidates)
+            }
+        }
+        let data = index()
+            .with_history()
+            .with_neural_search()
+            .with_streaming()
+            .with_single_key_priority();
+        let mut s = ahead_session(&data);
+        let mut request = s.request().unwrap();
+        request.deadline = None;
+        let boundary = request.alternatives()[0].1.clone();
+        let mut plans = [
+            example_plan(&data, &boundary, "woshinungyianlai"),
+            example_plan(&data, &boundary, "woshimingtianwo"),
+        ];
+        plans[0].job.choices[0].text = "我市明天来".into();
+        let published = AtomicBool::new(false);
+        let target = "我试明天来";
+        let mut model = RejectAfter {
+            published: &published,
+            rejected: false,
+            model: PrefixModel { calls: 0, target },
+        };
+        let mut worker = SentenceSession::contextual(&data);
+        let _ = worker
+            .beam
+            .search(&data, "wo'shi'ming'tian", "", &mut model, || true);
+        let rest = worker.finish_plans(&mut plans, &request, &mut model, |partial| {
+            assert_eq!(partial.len(), 1);
+            assert!(!published.swap(true, Ordering::Relaxed));
+            s.accept(&request.revision, partial);
+        });
+        if priority_suppressed() {
+            assert!(!published.load(Ordering::Relaxed));
+            assert!(!model.rejected);
+            assert_eq!(rest.len(), 2);
+            s.accept(&request.revision, rest);
+        } else {
+            assert!(model.rejected);
+            assert!(rest.is_empty());
+        }
+        assert!(s.push(b'i', None));
+        assert!(s.advanced());
+        assert_eq!(s.best().unwrap().text, target);
+    }
+
+    #[test]
+    fn tight_budget_delivers_the_first_key_then_marks_unfinished_plans_as_early() {
+        use super::super::tests::{ahead_session, index, PrefixModel};
+        use super::{Duration, Instant, SentenceSession};
+        let data = index()
+            .with_history()
+            .with_neural_search()
+            .with_streaming()
+            .with_single_key_priority()
+            .with_pool_trace();
+        let mut s = ahead_session(&data);
+        let mut request = s.request().unwrap();
+        // 不依赖墙钟竞速。人为令下一次搜索超出预算，保留真实的票据和评分。
+        request.deadline = Some(Instant::now() + Duration::from_secs(60));
+        let boundary = request.alternatives()[0].1.clone();
+        let mut plans = [
+            example_plan(&data, &boundary, "woshinungyianlai"),
+            example_plan(&data, &boundary, "woshimingtianwo"),
+            example_plan(&data, &boundary, "laiwoshilai"),
+        ];
+        let target = "我试明天来";
+        plans[0].job.choices[0].text = "我市明天来".into();
+        let mut worker = SentenceSession::contextual(&data);
+        let mut model = PrefixModel { calls: 0, target };
+        let _ = worker
+            .beam
+            .search(&data, "wo'shi'ming'tian", "", &mut model, || true);
+        let off = priority_suppressed();
+        let mut batches = 0;
+        let rest = worker.finish_with_budget(
+            &mut plans,
+            &request,
+            &mut model,
+            |partial| {
+                batches += 1;
+                assert_eq!(partial.len(), if off { 3 } else { 1 });
+                assert_eq!(partial[0].winner, target);
+                assert!(!partial[0].early);
+                assert!(partial[0].expanded);
+            },
+            |remaining, _| {
+                assert!(!off);
+                assert!(remaining > Duration::ZERO);
+                true
+            },
+        );
+        assert_eq!(batches, 1);
+        assert_eq!(rest.len(), 3);
+        assert_eq!(rest[0].winner, target);
+        assert!(!rest[0].early);
+        assert!(rest[0].expanded);
+        for f in &rest[1..] {
+            assert_eq!(f.early, !off);
+            if !off {
+                assert!(!f.expanded);
+                assert!(f.confirmed.is_none());
+            }
+        }
+        s.set_context("不同上文");
+        s.accept(&request.revision, rest);
+        assert!(s.push(b'i', None));
+        assert!(!s.advanced());
+    }
+
+    #[test]
+    fn first_single_key_uses_the_whole_batch_context_but_scores_only_its_candidates() {
+        use super::super::tests::{ahead_session, index};
+        use super::{CandidateScorer, SentenceSession};
+        struct CheckWindow(Vec<(String, usize)>);
+        impl CandidateScorer for CheckWindow {
+            fn preview_log_probabilities(
+                &mut self,
+                context: &str,
+                candidates: &[&str],
+            ) -> Vec<f32> {
+                self.log_probabilities(context, candidates)
+            }
+            fn context_length(&self) -> usize {
+                80
+            }
+            fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+                self.0.push((context.to_owned(), candidates.len()));
+                vec![0.; candidates.len()]
+            }
+        }
+
+        let data = index()
+            .with_history()
+            .with_streaming()
+            .with_single_key_priority();
+        let mut s = ahead_session(&data);
+        let mut request = s.request().unwrap();
+        request.deadline = None;
+        request.preceding = format!("{}{}", "上".repeat(16), "文".repeat(48)).into();
+        let boundary = request.alternatives()[0].1.clone();
+        let mut plans = [
+            example_plan(&data, &boundary, "woshinungyianlai"),
+            example_plan(&data, &boundary, "woshimingtianwo"),
+        ];
+        // 第一条单独评分能放入全部上文。第二条恰好跨过截断界线。
+        plans[1].job.choices[0].text = "长".repeat(16);
+        let mut model = CheckWindow(Vec::new());
+        let (first, rest) = plans.split_at(1);
+        let one = SentenceSession::rank_group(first, &request, &mut model, 1, rest);
+        let all = SentenceSession::rank(&plans, &request, &mut model, 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].early);
+        assert!(all[1].early);
+        assert!(all[1].confirmed.is_none());
+        assert_eq!(model.0, [("文".repeat(48), 1), ("文".repeat(48), 2)]);
+    }
+
+    #[test]
+    fn priority_preserves_the_existing_cold_and_mixed_batches() {
+        use super::super::tests::{ahead_session, index, PrefixModel};
+        use super::SentenceSession;
+        let data = index()
+            .with_history()
+            .with_neural_search()
+            .with_streaming()
+            .with_single_key_priority()
+            .with_pool_trace();
+        for warm in [false, true] {
+            let mut s = ahead_session(&data);
+            let mut request = s.request().unwrap();
+            request.deadline = None;
+            let boundary = request.alternatives()[0].1.clone();
+            let mut plans = [
+                example_plan(&data, &boundary, "woshinungyianlai"),
+                example_plan(&data, &boundary, "laiwoshilai"),
+            ];
+            let mut worker = SentenceSession::contextual(&data);
+            let mut model = PrefixModel {
+                calls: 0,
+                target: "我试明天来",
+            };
+            if warm {
+                let _ = worker
+                    .beam
+                    .search(&data, "wo'shi'ming'tian", "", &mut model, || true);
+            }
+            let mut batches = 0;
+            let rest = worker.finish_plans(&mut plans, &request, &mut model, |partial| {
+                batches += 1;
+                assert_eq!(partial.len(), 2);
+                assert_eq!(partial[0].early, !warm);
+                assert!(partial[1].early);
+            });
+            assert_eq!(batches, 1);
+            assert_eq!(rest.len(), 2);
+            assert!(rest.iter().all(|p| !p.early));
+        }
     }
 
     #[test]

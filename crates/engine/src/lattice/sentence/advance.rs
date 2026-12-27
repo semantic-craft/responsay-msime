@@ -48,6 +48,8 @@ pub(super) struct Forecast {
     pub winner: String,
     pub distilled: bool,
     pub early: bool,
+    // 走过扩展阶段但没找到有效语义路径的读音，不能据此替换另一条预测。
+    pub expanded: bool,
     pub confirmed: Option<super::context::Confirmed>,
     pub original: String,
     pub start: usize,
@@ -396,7 +398,7 @@ impl SentenceSession<'_> {
                 .as_ref()
                 .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), revision.as_ptr()))
             {
-                // 新的一键结果优先。若后台只来得及算完部分路径，保留再前一键
+                // 新的一键结果排在最前。若后台只来得及算完部分路径，保留再前一键
                 // 的双键结果，最多再活一个按键，且仍须验证两次实按和最终编辑。
                 let mut combined = forecasts;
                 combined.retain(|f| f.start == self.decoder.keys.len());
@@ -419,11 +421,15 @@ impl SentenceSession<'_> {
         };
         let end = self.decoder.keys.len();
         let mut hit = None;
+        let mut early_single = false;
         state.forecasts.retain_mut(|f| {
             if f.end() > end {
                 return true;
             }
-            if hit.is_none()
+            // 一键早批可能抢在上一轮已经搜完的双键结果之前。只在两者都
+            // 匹配本次真实输入时允许后者替换，完整单键仍优先。
+            let upgrade = early_single && f.boundary.ahead == 2 && !f.early && f.expanded;
+            if (hit.is_none() || upgrade)
                 && f.end() == end
                 && self.result.as_ref().is_some_and(|p| f.matches(p))
                 && f.reading
@@ -431,7 +437,9 @@ impl SentenceSession<'_> {
                     .rev()
                     .take(f.boundary.ahead)
                     .eq(self.decoder.keys[f.start..].iter().rev().map(|p| p.key))
+                && (!upgrade || self.decoder.index.single_key_priority_enabled())
             {
+                early_single = f.early && f.boundary.ahead == 1;
                 hit = Some((
                     std::mem::take(&mut f.winner),
                     f.distilled,
@@ -476,5 +484,98 @@ impl Forecast {
             && p.pinyin == self.reading
             && p.changes == self.boundary.changes
             && self.winner.chars().count() == p.text.chars().count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        tests::{ahead_session, index},
+        SentenceSession,
+    };
+    use super::{Arc, Boundary, Forecast};
+
+    #[test]
+    fn a_complete_pair_only_replaces_a_matching_unfinished_single() {
+        let disabled = std::env::var("RESPONSAY_NO_SINGLE_KEY_PRIORITY").as_deref() == Ok("1");
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Trial {
+            Match,
+            Off,
+            PairEarly,
+            PairUnexpanded,
+            DifferentOriginal,
+            DifferentReading,
+            DifferentEdits,
+            SingleComplete,
+        }
+        use Trial::*;
+        for case in [
+            Match,
+            Off,
+            PairEarly,
+            PairUnexpanded,
+            DifferentOriginal,
+            DifferentReading,
+            DifferentEdits,
+            SingleComplete,
+        ] {
+            let mut data = index().with_history().with_streaming().with_path_forecast();
+            if case != Off {
+                data = data.with_single_key_priority();
+            }
+            let mut actual = ahead_session(&data);
+            assert!(actual.push(b'i', None));
+            let p = actual.decoder.best().unwrap();
+            let (prefix, _) = p.pinyin.rsplit_once('\'').unwrap();
+            let mut s = SentenceSession::incremental(&data);
+            for &key in b"woshinungyianl" {
+                assert!(s.push(key, None));
+            }
+            let pair = s.request().unwrap();
+            let make = |ahead, winner: &str, early, expanded| Forecast {
+                reading: p.pinyin.clone(),
+                boundary: Arc::new(Boundary {
+                    pinyin: prefix.into(),
+                    changes: p.changes.clone(),
+                    end: pair.end - 1,
+                    ahead,
+                }),
+                winner: winner.into(),
+                distilled: false,
+                early,
+                expanded,
+                confirmed: None,
+                original: p.text.clone(),
+                start: pair.end + 2 - ahead,
+                snapshot: None,
+            };
+            let mut older = make(2, "我试明天来", case == PairEarly, case != PairUnexpanded);
+            match case {
+                DifferentOriginal => older.original.clear(),
+                DifferentReading => older.reading.push('a'),
+                DifferentEdits => Arc::get_mut(&mut older.boundary).unwrap().changes.clear(),
+                _ => {}
+            }
+            assert!(!p.changes.is_empty());
+            s.accept(&pair.revision, vec![older]);
+            assert!(s.push(b'a', None));
+            let one = s.request().unwrap();
+            let newer = make(
+                1,
+                "我市明天来",
+                case != SingleComplete,
+                case == SingleComplete,
+            );
+            s.accept(&one.revision, vec![newer]);
+            assert!(s.push(b'i', None));
+            assert!(s.advanced());
+            let expected = if case == Match && !disabled {
+                "我试明天来"
+            } else {
+                "我市明天来"
+            };
+            assert_eq!(s.best().unwrap().text, expected, "{case:?}");
+        }
     }
 }

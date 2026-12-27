@@ -405,7 +405,7 @@ impl MappedScorer {
         self.sums.fill(0.);
     }
 
-    fn score(&mut self, context: &str, texts: &[&str]) -> Option<Vec<f32>> {
+    fn score(&mut self, context: &str, texts: &[&str], preview: bool) -> Option<Vec<f32>> {
         const LN_20000: f64 = 9.903_487_552_536_127;
         self.calls += 1;
         self.max_batch = self.max_batch.max(texts.len());
@@ -500,6 +500,10 @@ impl MappedScorer {
         // 跨过容量线最多整理一次、重建一次，绝不拆批比较不同动态量化尺度下的分数。
         let same = self.context == self.history_buf && !self.prefixes.is_empty();
         let reused = same && (self.compact || self.prefixes.len() <= self.limit);
+        // 预览只能借用当前前缀并向尾部追加。重编码和压缩会改写原节点。
+        if preview && !reused {
+            return None;
+        }
         let mut need_context_encode = !reused;
         if need_context_encode {
             self.prefixes.encode_context(&self.history_buf);
@@ -516,6 +520,10 @@ impl MappedScorer {
             &mut self.pred_steps,
             &mut self.pred_tokens,
         );
+        if preview && before.is_none() {
+            // plan_keystroke 在超限时已恢复长度和查找表。
+            return None;
+        }
         if reused && self.compact && before.is_none() {
             let retained =
                 self.prefixes
@@ -600,6 +608,19 @@ impl MappedScorer {
 }
 
 impl CandidateScorer for MappedScorer {
+    fn preview_log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+        let before = self.prefixes.len();
+        let scores = self.score(context, candidates, true);
+        // 量化尺度随新增节点所在的批次变化。即使评分无效也要撤回临时节点，
+        // 使后续扩展和整批仍从同一前缀出发。无需复制原有的模型缓存。
+        if self.prefixes.len() != before {
+            self.prefixes.len = before;
+            self.prefixes.rebuild_table();
+            self.network.truncate(before);
+        }
+        scores.unwrap_or_default()
+    }
+
     fn context_changed(&mut self, _: &str) {
         self.forget();
     }
@@ -622,7 +643,7 @@ impl CandidateScorer for MappedScorer {
         if candidates.is_empty() || candidates.iter().any(|c| c.is_empty()) {
             return Vec::new();
         }
-        self.score(context, candidates).unwrap_or_else(|| {
+        self.score(context, candidates, false).unwrap_or_else(|| {
             self.rejected += 1;
             self.forget();
             Vec::new()
@@ -783,6 +804,77 @@ mod tests {
     #[cfg(feature = "runtime")]
     use crate::OnnxScorer;
     use std::{env, fs, path::PathBuf};
+
+    #[test]
+    #[ignore = "需要本机 MAPPED_WEIGHTS"]
+    fn preview_preserves_the_next_full_batch() {
+        let path = PathBuf::from(env::var_os("MAPPED_WEIGHTS").unwrap());
+        let preview = ["今晚出来吃饭吗", "今晚出来吃番茄"];
+        let full = [
+            "今晚出来吃饭吗",
+            "今晚出来吃番茄",
+            "今年的天气真好",
+            "朋友都到了",
+        ];
+        let bits = |scores: Vec<f32>| scores.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        for bf16 in [false, true] {
+            for compact in [false, true] {
+                let open = || {
+                    let mut s = MappedScorer::open_with_storage(&path, 192, bf16).unwrap();
+                    s.compact = compact;
+                    s
+                };
+                let mut expected = open();
+                let mut actual = open();
+                assert!(actual.preview_log_probabilities("", &preview).is_empty());
+                for model in [&mut expected, &mut actual] {
+                    model.prime_context("你好");
+                }
+                assert!(actual
+                    .preview_log_probabilities("换了上文", &preview)
+                    .is_empty());
+                let first = actual.preview_log_probabilities("你好", &preview);
+                assert_eq!(first.len(), preview.len());
+                assert_eq!(
+                    bits(first),
+                    bits(actual.preview_log_probabilities("你好", &preview))
+                );
+                let control = expected.log_probabilities("你好", &full);
+                assert_eq!(control.len(), full.len());
+                assert_eq!(bits(control), bits(actual.log_probabilities("你好", &full)));
+                // 正式 192 节点上限。禁用压缩时，本次仍可追加到物理上限。
+                let long = "好".repeat(CONTEXT);
+                let seed = "你".repeat(124);
+                for model in [&mut expected, &mut actual] {
+                    model.prime_context(&long);
+                    assert_eq!(model.log_probabilities(&long, &[&seed]).len(), 1);
+                }
+                let before = actual.prefixes.len();
+                assert_eq!(before, 188);
+                let resets = actual.resets;
+                let cap = if compact { 192 } else { MAX_NODES };
+                // 先填到上限再多一个节点，验证部分追加后回滚，且原前缀仍可复用。
+                let fits = "我".repeat(cap - before + 1);
+                let overflow = format!("{fits}我");
+                assert_eq!(actual.preview_log_probabilities(&long, &[&fits]).len(), 1);
+                assert_eq!(actual.prefixes.len(), before);
+                assert!(actual
+                    .preview_log_probabilities(&long, &[&overflow])
+                    .is_empty());
+                assert_eq!(actual.resets, resets);
+                assert_eq!(actual.prefixes.len(), before);
+                assert_eq!(
+                    bits(actual.preview_log_probabilities(&long, &[&seed])),
+                    bits(expected.log_probabilities(&long, &[&seed]))
+                );
+                for (text, pool) in [(long.as_str(), &full[..]), ("另一段", &preview[..])] {
+                    let control = expected.log_probabilities(text, pool);
+                    assert_eq!(control.len(), pool.len());
+                    assert_eq!(bits(control), bits(actual.log_probabilities(text, pool)));
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "需要本机 MAPPED_WEIGHTS"]

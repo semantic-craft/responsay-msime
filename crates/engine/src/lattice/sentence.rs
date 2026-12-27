@@ -111,6 +111,7 @@ pub struct SentenceIndex {
     lookahead: bool,
     stream: bool,
     predict_path: bool,
+    single_key_priority: bool,
     mobile_recall: bool,
     standalone_distill: bool,
     capture: bool,
@@ -329,6 +330,20 @@ impl SentenceIndex {
         self
     }
 
+    /// 流式预测有多个可复用前缀时，优先交付首条单键，并为整批排序留出时间。
+    /// 不延长截止时间，也不在输入线程评分。设置 RESPONSAY_NO_SINGLE_KEY_PRIORITY=1 可停用。
+    pub fn with_single_key_priority(mut self) -> Self {
+        self.single_key_priority = true;
+        self
+    }
+
+    fn single_key_priority_enabled(&self) -> bool {
+        self.stream
+            && self.single_key_priority
+            && std::env::var_os("RESPONSAY_NO_SINGLE_KEY_PRIORITY").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+    }
+
     /// 在移动端的多条纠错读音之间，用编辑分布和字序复核近分路径。
     /// 需要启用字序表的读音评分。整词和强偏触受保护。原拼仅复核句中孤立元音。
     pub fn with_mobile_recall(mut self) -> Self {
@@ -482,6 +497,7 @@ impl SentenceIndex {
             lookahead: false,
             stream: false,
             predict_path: false,
+            single_key_priority: false,
             mobile_recall: false,
             standalone_distill: false,
             capture: false,
