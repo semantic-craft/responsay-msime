@@ -289,6 +289,12 @@ impl Network {
         })
     }
 
+    // 仅撤销尾部追加。下次 append 会覆写临时节点的 K、V、隐藏向量和行和。
+    pub(super) fn truncate(&mut self, len: usize) {
+        debug_assert!(len <= self.used);
+        self.used = len;
+    }
+
     pub fn reset(&mut self) {
         self.used = 0;
         if self.scratch.capacity() > 7 * SCRATCH_RETAIN_NODES * D {
