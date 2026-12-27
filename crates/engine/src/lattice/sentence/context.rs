@@ -1,5 +1,8 @@
 //! 音节固定后再处理同音歧义。首选先就绪，整句语义打分只交给后台。
+mod confirmation;
+pub(super) use confirmation::Confirmed;
 pub(super) mod preview;
+pub(super) mod settle;
 
 use super::{SentenceIndex, SentenceSession};
 use crate::dictionary::pinyin_mmap::MmapPinyinStore;
@@ -47,6 +50,9 @@ pub struct ContextJob {
     anchors: u64,
     // 移动端已校验的词图首选中，长词覆盖的位置。与预测使用的原始分词绑定。
     protected: u64,
+    // 掩码为零可能只是分词不可核验。独立保留是否仍持有已验证的原拼首行。
+    literal: bool,
+    expanded: bool,
     revision: Arc<()>,
     preceding: Arc<str>,
     choices: Vec<Candidate>,
@@ -60,6 +66,7 @@ pub struct ContextResult {
     revision: Arc<()>,
     winner: String,
     confident: bool,
+    confirmed: Option<Confirmed>,
 }
 
 pub(super) struct Snapshot {
@@ -68,6 +75,11 @@ pub(super) struct Snapshot {
 }
 
 impl ContextResult {
+    // 普通结果会换首选或提供可继承的前缀时，不得被宿主可能拒绝的附加答案顶掉。
+    pub(super) fn leaves_unchanged(&self, displayed: &str) -> bool {
+        !self.confident && self.winner == displayed
+    }
+
     pub(super) fn current(&self) -> bool {
         Arc::strong_count(&self.revision) > 1
     }
@@ -132,18 +144,31 @@ impl ContextJob {
 
     /// 回放时可选导出各项分数，生产打分不建立诊断缓冲区。
     pub fn score_with_trace(
+        self,
+        model: &mut dyn CandidateScorer,
+        output: Option<&mut dyn std::io::Write>,
+    ) -> Option<ContextResult> {
+        self.score_checked(model, output, None)
+    }
+
+    fn score_checked(
         mut self,
         model: &mut dyn CandidateScorer,
         output: Option<&mut dyn std::io::Write>,
+        displayed: Option<&str>,
     ) -> Option<ContextResult> {
         self.expand();
         let snapshot = self.snapshot("current");
         if self.choices.len() == 1 {
+            if displayed.is_some() {
+                return None;
+            }
             return Some(ContextResult {
                 snapshot,
                 revision: self.revision,
                 winner: self.choices.remove(0).text,
                 confident: false,
+                confirmed: None,
             });
         }
         let phrases: Vec<_> = self.alternatives().collect();
@@ -153,7 +178,16 @@ impl ContextJob {
         if scores.len() != phrases.len() || scores.iter().any(|s| !s.is_finite()) {
             return None;
         }
-        let (leader, confident) = self.choose(&scores, length, model.static_evidence_weight());
+        let weight = model.static_evidence_weight();
+        let (leader, margin) = self.choice_margin(&scores, length, weight);
+        let confident = if let Some(old) = displayed {
+            if !self.strong_change(&scores, length, weight, leader, margin, old) {
+                return None;
+            }
+            false
+        } else {
+            leader != 0 && margin >= 1.
+        };
         if let Some(out) = output {
             for pair in &self.pairs {
                 writeln!(
@@ -181,13 +215,20 @@ impl ContextJob {
         }
         Some(ContextResult {
             snapshot,
+            confirmed: self.confirmation(&scores, length, leader, margin),
             revision: self.revision,
             winner: self.choices.into_iter().nth(leader)?.text,
             confident,
         })
     }
 
+    #[cfg(test)]
     fn choose(&self, scores: &[f32], length: usize, weight: f64) -> (usize, bool) {
+        let (winner, margin) = self.choice_margin(scores, length, weight);
+        (winner, winner != 0 && margin >= 1.)
+    }
+
+    fn choice_margin(&self, scores: &[f32], length: usize, weight: f64) -> (usize, f32) {
         let weight = weight.clamp(0., 1.) as f32;
         let mut leader = 0;
         let mut margin = 0.5f32;
@@ -258,7 +299,7 @@ impl ContextJob {
         if leader == 0 {
             if let Some(i) = self.choices.iter().position(|c| c.previewed) {
                 if relative(i) > 0.5 - 2.0 {
-                    return (i, false);
+                    return (i, 0.);
                 }
             }
         }
@@ -271,9 +312,9 @@ impl ContextJob {
                 margin,
             )
         {
-            return (0, false);
+            return (0, 0.);
         }
-        (leader, leader != 0 && margin >= 1.)
+        (leader, margin)
     }
 }
 
@@ -328,16 +369,16 @@ impl<'a> SentenceSession<'a> {
         reading: &str,
         model: &mut dyn CandidateScorer,
         current: impl Fn() -> bool,
-    ) {
+    ) -> bool {
         let index = &self.decoder.index;
         if !index.neural || reading.is_empty() {
-            return;
+            return false;
         }
         let paths = self
             .beam
             .search(index, reading, &job.preceding, model, &current);
         if !current() {
-            return;
+            return false;
         }
         let top = job
             .choices
@@ -378,13 +419,15 @@ impl<'a> SentenceSession<'a> {
                 c.bonus += delta;
                 if pack.sequence() {
                     if !current() {
-                        return;
+                        return false;
                     }
                     job.evidence
                         .push(self.beam.sequence.evidence_extended(pack, &c.text));
                 }
             }
         }
+        job.expanded = has_paths;
+        has_paths
     }
 
     pub(super) fn forecast(
@@ -591,9 +634,12 @@ impl<'a> SentenceSession<'a> {
             };
             let end = offset + job.choices.len();
             let length = job.choices[0].text.chars().count();
-            let (leader, _) =
-                job.choose(&scores[offset..end], length, model.static_evidence_weight());
+            let values = &scores[offset..end];
+            let (leader, margin) =
+                job.choice_margin(values, length, model.static_evidence_weight());
             forecasts.push(super::advance::Forecast {
+                early: i >= completed,
+                confirmed: job.confirmation(values, length, leader, margin),
                 start: request.end,
                 snapshot: job.snapshot(stage),
                 reading: reading.clone(),
@@ -817,11 +863,16 @@ impl<'a> SentenceSession<'a> {
         {
             return;
         }
+        let mut literal = false;
         if let Some(mask) = protected.filter(|_| {
             !keep_compact
                 && !strong_phrase
                 && !self.prefix.as_ref().is_some_and(|p| p.matches(prediction))
         }) {
+            literal = aligned
+                && prediction.edits == 0
+                && !prediction.repaired_fragment
+                && prediction.text == choices[0].text;
             preview::select(&self.decoder.index, prediction, &mut choices, mask);
         }
         let revision = Arc::new(());
@@ -832,6 +883,8 @@ impl<'a> SentenceSession<'a> {
             evidence: Vec::new(),
             anchors,
             protected: protected.unwrap_or(0),
+            literal,
+            expanded: false,
             revision,
             choices,
             store: self.decoder.index.store.clone(),
@@ -873,6 +926,9 @@ impl<'a> SentenceSession<'a> {
         };
         self.revision = None;
         self.snapshot = result.snapshot;
+        if let Some(state) = &mut self.advance {
+            state.confirmed = result.confirmed;
+        }
         p.distilled_homophone &= p.text == result.winner;
         p.text = result.winner;
         self.prefix = None;
@@ -1273,6 +1329,8 @@ mod tests {
                 evidence: Vec::new(),
                 anchors: 0,
                 protected: 0,
+                literal: false,
+                expanded: false,
                 revision: std::sync::Arc::new(()),
                 preceding: std::sync::Arc::from(""),
                 choices: vec![super::Candidate {
@@ -1347,6 +1405,8 @@ mod tests {
             evidence: Vec::new(),
             anchors: 0,
             protected: 0,
+            literal: false,
+            expanded: false,
             revision: Arc::new(()),
             choices: vec![Candidate {
                 bonus: 0.,

@@ -11,18 +11,19 @@ struct Layer<const N: usize, const M: usize> {
 }
 
 struct Model {
-    vocab: [u16; 2301],
-    embedding: [[i8; 10]; 2304],
-    mean: [f32; 64],
-    scale: [f32; 64],
-    first: Layer<72, 24>,
+    vocab: [u16; 4093],
+    embedding: [[i8; 16]; 4096],
+    mean: [f32; 70],
+    scale: [f32; 70],
+    first: Layer<78, 24>,
     second: Layer<24, 12>,
     output: Layer<12, 1>,
-    window: Layer<50, 32>,
-    projection: Layer<32, 8>,
+    window: Layer<80, 40>,
+    projection: Layer<40, 8>,
+    frequencies: Frequencies,
 }
 
-// 一行最多累加 72 个 127²，不会溢出 i32。训练端在半整数处向上取整。
+// 一行最多累加 80 个 127²，不会溢出 i32。训练端在半整数处向上取整。
 fn quantize(v: f32) -> i8 {
     (v + 0.5).floor().clamp(-127., 127.) as i8
 }
@@ -42,11 +43,10 @@ impl<const N: usize, const M: usize> Layer<N, M> {
 }
 
 impl Model {
-    // 未收录的字对应零向量。句首、句末分别对应第 1、2 行。
-    fn window(&self, text: &[u16], at: usize) -> Option<[i8; 8]> {
-        let mut x = [0; 50];
-        for (i, values) in x.chunks_exact_mut(10).enumerate() {
-            let code = if at + i < 2 {
+    // 句首和句末分别用第 1、2 行，未收录的字用第 0 行。词频与局部网络共用查表结果。
+    fn ids(&self, text: &[u16], at: usize) -> [usize; 5] {
+        std::array::from_fn(|i| {
+            if at + i < 2 {
                 1
             } else if at + i >= text.len() + 2 {
                 2
@@ -54,20 +54,28 @@ impl Model {
                 self.vocab
                     .binary_search(&text[at + i - 2])
                     .map_or(0, |id| id + 3)
-            };
-            if i == 2 && code == 0 {
-                return None;
             }
-            values.copy_from_slice(&self.embedding[code]);
+        })
+    }
+
+    fn window(&self, ids: [usize; 5]) -> Option<[i8; 8]> {
+        if ids[2] == 0 {
+            return None;
+        }
+        let mut x = [0; 80];
+        for (dst, id) in x.chunks_exact_mut(16).zip(ids) {
+            dst.copy_from_slice(&self.embedding[id]);
         }
         Some(self.projection.hidden(&self.window.hidden(&x)))
     }
-    fn classify(&self, x: &[f32; 64], local: [i16; 8]) -> f32 {
-        let mut features = [0; 72];
-        for (i, value) in x.iter().enumerate() {
+
+    fn classify(&self, x: &[f32; 64], local: &Evidence) -> f32 {
+        let mut features = [0; 78];
+        let extra = local.counts();
+        for (i, value) in x.iter().chain(&extra).enumerate() {
             features[i] = quantize((value - self.mean[i]) * self.scale[i]);
         }
-        for (dst, v) in features[64..].iter_mut().zip(local) {
+        for (dst, v) in features[70..].iter_mut().zip(local.delta) {
             *dst = v.clamp(-127, 127) as i8;
         }
         let a = self.first.hidden(&features);
@@ -76,10 +84,53 @@ impl Model {
     }
 }
 
+const PAIRS: usize = 12_000;
+struct Frequencies {
+    singles: [u8; 4096],
+    offsets: [u16; 4097],
+    followers: [u16; PAIRS],
+    values: [u8; PAIRS],
+}
+
+impl Frequencies {
+    fn adjacent(&self, left: usize, right: usize) -> u8 {
+        let start = usize::from(self.offsets[left]);
+        let end = usize::from(self.offsets[left + 1]);
+        self.followers[start..end]
+            .binary_search(&(right as u16))
+            .map_or(0, |index| self.values[start + index])
+    }
+
+    // 每个变字都看左邻和右邻。两字一起变化时中间那一对对两个位置都有贡献。
+    fn add(&self, counts: &mut [i16; 3], [_, l, c, r, _]: [usize; 5]) {
+        counts[0] += i16::from(self.singles[c]);
+        counts[1] += i16::from(self.adjacent(l, c));
+        counts[2] += i16::from(self.adjacent(c, r));
+    }
+}
+
+#[derive(Default)]
+struct Evidence {
+    delta: [i16; 8],
+    before: [i16; 3],
+    after: [i16; 3],
+}
+
+impl Evidence {
+    fn counts(&self) -> [f32; 6] {
+        let mut x = [0.; 6];
+        for i in 0..3 {
+            x[i] = f32::from(self.after[i] - self.before[i]);
+            x[i + 3] = f32::from(self.after[i] + self.before[i]) * 0.5;
+        }
+        x
+    }
+}
+
 impl Difference {
-    fn local_score(&self) -> Option<[i16; 8]> {
+    fn local_score(&self) -> Option<Evidence> {
         let mut positions = self.changed;
-        let mut delta = [0i16; 8];
+        let mut evidence = Evidence::default();
         while positions != 0 {
             let i = positions.trailing_zeros() as usize;
             positions &= positions - 1;
@@ -88,16 +139,17 @@ impl Difference {
             if pronoun(self.left[i]) && pronoun(self.right[i]) {
                 return None;
             }
-            if let (Some(a), Some(b)) = (
-                MODEL.window(&self.left[..self.len], i),
-                MODEL.window(&self.right[..self.len], i),
-            ) {
+            let a = MODEL.ids(&self.left[..self.len], i);
+            let b = MODEL.ids(&self.right[..self.len], i);
+            MODEL.frequencies.add(&mut evidence.before, a);
+            MODEL.frequencies.add(&mut evidence.after, b);
+            if let (Some(left), Some(right)) = (MODEL.window(a), MODEL.window(b)) {
                 for k in 0..8 {
-                    delta[k] += i16::from(b[k]) - i16::from(a[k]);
+                    evidence.delta[k] += i16::from(right[k]) - i16::from(left[k]);
                 }
             }
         }
-        Some(delta)
+        Some(evidence)
     }
 }
 
@@ -162,7 +214,7 @@ impl Table {
                 }
             }
         });
-        Some(MODEL.classify(&x.map(|v| v.clamp(-1., 1.)), local))
+        Some(MODEL.classify(&x.map(|v| v.clamp(-1., 1.)), &local))
     }
 }
 
@@ -173,10 +225,19 @@ mod tests {
     #[test]
     fn quantized_windows_match_the_reference_at_both_edges() {
         let text: Vec<u16> = "今天开始写字".encode_utf16().collect();
-        assert_eq!(MODEL.window(&text, 0), Some([11, 18, 15, 0, 5, 1, 0, 12]));
-        assert_eq!(MODEL.window(&text, 3), Some([19, 12, 8, 0, 0, 9, 0, 18]));
-        assert_eq!(MODEL.window(&text, 5), Some([13, 19, 13, 0, 1, 3, 0, 10]));
-        assert_eq!(MODEL.window(&[0], 0), None);
+        assert_eq!(
+            MODEL.window(MODEL.ids(&text, 0)),
+            Some([2, 0, 12, 1, 7, 16, 11, 11])
+        );
+        assert_eq!(
+            MODEL.window(MODEL.ids(&text, 3)),
+            Some([4, 0, 14, 3, 0, 14, 14, 12])
+        );
+        assert_eq!(
+            MODEL.window(MODEL.ids(&text, 5)),
+            Some([2, 0, 12, 8, 1, 18, 12, 9])
+        );
+        assert_eq!(MODEL.window(MODEL.ids(&[0], 0)), None);
         assert_eq!(quantize(-1.5), -1);
         assert_eq!(quantize(-0.5), 0);
         assert_eq!(quantize(0.5), 1);
@@ -184,13 +245,33 @@ mod tests {
 
     #[test]
     fn paired_logits_match_the_offline_student() {
-        let base = MODEL.classify(&[0.; 64], [0; 8]);
-        assert!((base + 0.986_397_74).abs() < 1e-5);
+        let base = MODEL.classify(&[0.; 64], &Evidence::default());
+        assert!((base + 0.258_531_63).abs() < 1e-5);
         let pair = Difference::new("我们在也别这样做了", "我们再也别这样做了", 3).unwrap();
         let delta = pair.local_score().unwrap();
-        assert!((MODEL.classify(&[0.; 64], delta) + 1.013_370_4).abs() < 1e-5);
+        assert!((MODEL.classify(&[0.; 64], &delta) - 0.467_924_2).abs() < 1e-5);
+        assert_eq!(delta.counts(), [-32.0, -33.0, 7.0, 214.0, 141.5, 144.5]);
         let backward = Difference::new("我们再也别这样做了", "我们在也别这样做了", 3).unwrap();
-        assert_eq!(backward.local_score(), Some(delta.map(|v| -v)));
+        let reverse = backward.local_score().unwrap();
+        assert_eq!(reverse.delta, delta.delta.map(|v| -v));
+        assert_eq!(reverse.before, delta.after);
+        assert_eq!(reverse.after, delta.before);
+    }
+
+    #[test]
+    fn statistics_preserve_each_side_without_an_embedding() {
+        let mut missing = [0i16; 3];
+        let mut known = missing;
+        let ids = MODEL.ids(&['我' as u16, '们' as u16, '在' as u16], 1);
+        for _ in 0..3 {
+            MODEL
+                .frequencies
+                .add(&mut missing, [1, ids[1], 0, ids[3], 2]);
+            MODEL.frequencies.add(&mut known, ids);
+        }
+        assert_eq!(missing, [0; 3]);
+        assert!(known[0] > 255);
+        assert_eq!(known[0], 3 * i16::from(MODEL.frequencies.singles[ids[2]]));
     }
 
     #[test]
