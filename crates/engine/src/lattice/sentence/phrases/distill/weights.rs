@@ -1,6 +1,6 @@
 //! 构建时读取小端序量化参数。模型和代码一起更新，输入时无需打开文件或分配张量。
 use super::Model;
-const BYTES: &[u8; 32654] = include_bytes!("student.q8");
+const BYTES: &[u8; 128952] = include_bytes!("student.q8");
 
 struct Reader(usize);
 impl Reader {
@@ -13,6 +13,42 @@ impl Reader {
             i += 1;
         }
         v
+    }
+    const fn ids<const N: usize>(&mut self) -> [u16; N] {
+        let mut out = [0; N];
+        let mut i = 0;
+        while i < N {
+            out[i] = u16::from_le_bytes(self.next());
+            i += 1;
+        }
+        out
+    }
+
+    const fn frequencies(&mut self) -> super::Frequencies {
+        assert!(u32::from_le_bytes(self.next()) == u32::from_le_bytes(*b"P16A"));
+        assert!(u32::from_le_bytes(self.next()) as usize == super::PAIRS);
+        let table = super::Frequencies {
+            singles: self.next(),
+            offsets: self.ids(),
+            followers: self.ids(),
+            values: self.next(),
+        };
+        assert!(table.offsets[0] == 0 && table.offsets[4096] as usize == super::PAIRS);
+        let mut i = 0;
+        while i < 4096 {
+            let start = table.offsets[i] as usize;
+            let end = table.offsets[i + 1] as usize;
+            assert!(start <= end);
+            let mut j = start;
+            while j < end {
+                let right = table.followers[j];
+                assert!(right >= 3 && right < 4096);
+                assert!(j == start || table.followers[j - 1] < right);
+                j += 1;
+            }
+            i += 1;
+        }
+        table
     }
     const fn scalars<const N: usize>(&mut self) -> [f32; N] {
         let mut v = [0.; N];
@@ -48,10 +84,10 @@ impl Reader {
 
 pub(super) static MODEL: Model = {
     let mut reader = Reader(0);
-    let mut vocab = [0; 2301];
+    let vocab: [u16; 4093] = reader.ids();
+    assert!(vocab[0] >= 3);
     let mut i = 0;
     while i < vocab.len() {
-        vocab[i] = u16::from_le_bytes(reader.next());
         assert!(i == 0 || vocab[i - 1] < vocab[i]);
         i += 1;
     }
@@ -65,6 +101,7 @@ pub(super) static MODEL: Model = {
         output: reader.layer(),
         window: reader.layer(),
         projection: reader.layer(),
+        frequencies: reader.frequencies(),
     };
     assert!(reader.0 == BYTES.len());
     model
@@ -75,6 +112,6 @@ fn embedded_student_matches_the_evaluated_parameters() {
     use crate::lattice::sentence::asset::{decode_hex_32, sha256_digest};
     assert_eq!(
         sha256_digest(BYTES),
-        decode_hex_32(b"c5bb421a09bcbf68863261a3fe0f6ba566b73b89add30428a02b626ab468c211")
+        decode_hex_32(b"ff0069fc9feb5ecc665bb1b565ab6a66716d88b31913e4aad8e46299ccc5dde4")
     );
 }

@@ -19,14 +19,21 @@ pub(super) struct Advance {
     boundaries: std::collections::VecDeque<Arc<Boundary>>,
     forecasts: Vec<Forecast>,
     used: bool,
+    pub(super) confirmed: Option<super::context::Confirmed>,
     ticket: Option<Arc<()>>,
     last: Option<Instant>,
     rebuild: bool,
 }
 
+pub(super) struct Settlement {
+    pub revision: Weak<()>,
+    pub displayed: Box<str>,
+}
+
 pub(super) struct Request {
     pub revision: Weak<()>,
     pub preceding: Arc<str>,
+    pub settle: Option<Settlement>,
     boundaries: Vec<Arc<Boundary>>,
     // 只在当前会话的后台任务中使用，绝不将模拟键写入前台按键序列。
     observed: Option<Vec<Press>>,
@@ -40,12 +47,18 @@ pub(super) struct Forecast {
     pub boundary: Arc<Boundary>,
     pub winner: String,
     pub distilled: bool,
+    pub early: bool,
+    pub confirmed: Option<super::context::Confirmed>,
     pub original: String,
     pub start: usize,
     pub snapshot: Option<super::context::Snapshot>,
 }
 
 impl Request {
+    pub(super) fn observed_by(&self, decoder: &SentenceDecoder<'_>) -> bool {
+        self.observed.as_ref() == Some(&decoder.keys)
+    }
+
     pub fn alive(&self) -> bool {
         self.revision.strong_count() > 0
     }
@@ -241,6 +254,7 @@ impl SentenceSession<'_> {
         if let Some(state) = &mut self.advance {
             state.ticket = None;
             state.boundaries.clear();
+            state.confirmed = None;
             // 退回主路后最多保留下一次实按所需的分数。
             state
                 .forecasts
@@ -268,6 +282,7 @@ impl SentenceSession<'_> {
         }
         if let Some(state) = &mut self.advance {
             state.used = false;
+            state.confirmed = None;
             state.ticket = None;
             state
                 .forecasts
@@ -281,6 +296,7 @@ impl SentenceSession<'_> {
         };
         let end = self.decoder.keys.len() - 1;
         state.used = false;
+        state.confirmed = None;
         state.ticket = None;
         if self.decoder.index.predict_path || state.rebuild {
             return;
@@ -347,6 +363,24 @@ impl SentenceSession<'_> {
         Some(Request {
             revision: Arc::downgrade(state.ticket.get_or_insert_with(|| Arc::new(()))),
             preceding: self.preceding.clone(),
+            settle: self
+                .revision
+                .as_ref()
+                .filter(|_| {
+                    forecast
+                        && self.decoder.index.mobile_recall
+                        && self.prefix.is_none()
+                        && (self.pending.is_some() || state.used)
+                })
+                .and_then(|revision| {
+                    let p = self.result.as_ref()?;
+                    (p.edits == 0 && !p.repaired_fragment && p.text.chars().nth(5).is_some()).then(
+                        || Settlement {
+                            revision: Arc::downgrade(revision),
+                            displayed: p.text.as_str().into(),
+                        },
+                    )
+                }),
             boundaries: state.boundaries.iter().cloned().collect(),
             observed: forecast.then(|| self.decoder.keys.clone()),
             tail,
@@ -402,16 +436,23 @@ impl SentenceSession<'_> {
                     std::mem::take(&mut f.winner),
                     f.distilled,
                     f.snapshot.take(),
+                    f.early,
+                    f.confirmed,
                 ));
             }
             false
         });
-        let (Some((winner, distilled, snapshot)), Some(p)) = (hit, &mut self.result) else {
+        let (Some((winner, distilled, snapshot, early, confirmed)), Some(p)) =
+            (hit, &mut self.result)
+        else {
             return false;
         };
         state.used = true;
+        state.confirmed = confirmed;
         self.pending = None;
-        self.revision = None;
+        // 早批已经可直接上屏。仅为后台剩余时间的复核分配一次性票据。
+        self.revision =
+            (early && self.contextual && self.decoder.index.mobile_recall).then(|| Arc::new(()));
         self.prefix = None;
         self.snapshot = snapshot;
         p.text = winner;

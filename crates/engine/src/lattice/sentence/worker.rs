@@ -39,6 +39,7 @@ pub struct WorkerStats {
 struct Mailbox {
     pending: Option<Work>,
     ready: Option<ContextResult>,
+    settled: Option<ContextResult>,
     next: Option<(std::sync::Weak<()>, Vec<Forecast>)>,
     replaced: usize,
 }
@@ -155,6 +156,7 @@ impl ContextWorker {
                         }
                         model.context_changed("");
                         let mut slot = control.mailbox.lock().unwrap();
+                        slot.settled = None;
                         if slot.ready.as_ref().is_some_and(|r| !r.current()) {
                             slot.ready = None;
                         }
@@ -222,6 +224,7 @@ impl ContextWorker {
                     let mut cancelled = false;
                     // 流式路径先用当前已有词图的有限候选交付结果。前台不消费
                     // 未完成的预测，模型调用间检查版本与排队时开始的截止时间。
+                    let had_current = work.current.is_some();
                     if stream {
                         if let Some(job) = work.current.take() {
                             let deadline = work.next.as_ref().and_then(|r| r.deadline);
@@ -255,6 +258,32 @@ impl ContextWorker {
                             };
                             let forecasts = session.forecast(&request, &mut *model, &mut publish);
                             publish(forecasts);
+                            // 已交付的普通首选和下一键预测不等待复核。若已有结果已被取走，也不再投递。
+                            let allowed = !had_current
+                                || request.settle.as_ref().is_some_and(|s| {
+                                    control.mailbox.try_lock().is_ok_and(|slot| {
+                                        slot.pending.is_none()
+                                            && slot
+                                                .ready
+                                                .as_ref()
+                                                .is_some_and(|r| r.leaves_unchanged(&s.displayed))
+                                    })
+                                });
+                            if let Some(full) = allowed
+                                .then(|| session.refine(&request, &mut *model, &control.stop))
+                                .flatten()
+                            {
+                                let mut slot = control.mailbox.lock().unwrap();
+                                if slot.pending.is_none()
+                                    && request.current()
+                                    && !control.stop.load(Ordering::Acquire)
+                                    && full.current()
+                                    && slot.ready.is_some() == had_current
+                                {
+                                    slot.settled = Some(full);
+                                    output_flag.ready.store(true, Ordering::Release);
+                                }
+                            }
                         }
                         if !request.alive() {
                             stats.cancelled += 1;
@@ -341,7 +370,7 @@ impl ContextWorker {
             queued,
         });
         slot.replaced += usize::from(old.is_some());
-        let discard = (slot.ready.take(), slot.next.take());
+        let discard = (slot.ready.take(), slot.next.take(), slot.settled.take());
         self.shared.has_output.clear_if_set();
         drop(slot);
         self.thread.unpark();
@@ -359,8 +388,10 @@ impl ContextWorker {
         };
         let next = slot.next.take();
         let result = slot.ready.take();
+        let discarded = slot.settled.take();
         self.shared.has_output.clear_if_set();
         drop(slot);
+        drop(discarded);
         if let Some((revision, forecasts)) = next {
             session.accept(&revision, forecasts);
         }
@@ -377,12 +408,13 @@ impl ContextWorker {
             return false;
         };
         let result = slot.ready.take();
+        let settled = slot.settled.take();
         self.shared.has_output.ready.store(false, Ordering::Release);
         if slot.next.is_none() {
             self.shared.has_output.any.store(false, Ordering::Release);
         }
         drop(slot);
-        result.is_some_and(|result| session.apply(result))
+        session.apply_ready(result, settled)
     }
 }
 
@@ -470,5 +502,49 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn continued_typing_never_accepts_the_settlement_slot() {
+        use crate::lattice::sentence::tests::PrefixModel;
+        let index = index().with_history();
+        let target = "我市来";
+        let mut model = PrefixModel { calls: 0, target };
+        let worker = ContextWorker::start(Box::new(PrefixModel { calls: 0, target })).unwrap();
+        for action in 0..4 {
+            let mut session = SentenceSession::contextual(&index);
+            for &key in b"woshilai" {
+                assert!(session.push(key, None));
+            }
+            let old = session.best().unwrap().text.clone();
+            let result = session.take_job().unwrap().score(&mut model).unwrap();
+            worker.shared.control.mailbox.lock().unwrap().settled = Some(result);
+            worker
+                .shared
+                .has_output
+                .ready
+                .store(true, Ordering::Release);
+            worker.shared.has_output.any.store(true, Ordering::Release);
+            match action {
+                0 => {
+                    assert!(worker.poll_ready(&mut session));
+                    assert_eq!(session.best().unwrap().text, target);
+                }
+                1 => {
+                    assert!(!worker.poll(&mut session));
+                    assert_eq!(session.best().unwrap().text, old);
+                }
+                2 => {
+                    session.set_context("新上文");
+                    assert!(!worker.poll_ready(&mut session));
+                }
+                _ => {
+                    worker.reset(&mut session);
+                    assert!(session.best().is_none());
+                }
+            }
+            assert!(!worker.poll_ready(&mut session));
+        }
+        worker.shutdown().unwrap();
     }
 }

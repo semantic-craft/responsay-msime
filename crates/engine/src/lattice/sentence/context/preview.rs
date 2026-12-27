@@ -66,9 +66,9 @@ fn choose<'a>(
     // 词图排序靠后的备选需要更强的分差。紧凑词图独立选出的原句没有词典名次。
     let (rank, picked) = best?;
     let (min_score, min_gap) = if rank > LOCAL_ROWS / 2 && picked.words.is_some() {
-        (1.5, 1.0)
+        (1.5, 0.5)
     } else {
-        (0.8, 0.5)
+        (0.8, 0.0)
     };
     if top <= min_score
         || top - second <= min_gap
@@ -467,6 +467,7 @@ mod tests {
         }
         session.flush_buffered();
         assert!(!session.apply(ContextResult {
+            confirmed: None,
             snapshot: None,
             revision: job.revision,
             winner: "你有空也可以看看".into(),
@@ -534,6 +535,8 @@ mod arbitration_tests {
             evidence: Vec::new(),
             anchors: 0,
             protected: 0,
+            literal: false,
+            expanded: false,
             revision: Arc::new(()),
             preceding: Arc::from(""),
             choices,
