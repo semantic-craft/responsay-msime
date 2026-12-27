@@ -110,7 +110,7 @@ impl Frequencies {
 }
 
 #[derive(Default)]
-struct Evidence {
+pub(super) struct Evidence {
     delta: [i16; 8],
     before: [i16; 3],
     after: [i16; 3],
@@ -128,15 +128,14 @@ impl Evidence {
 }
 
 impl Difference {
-    fn local_score(&self) -> Option<Evidence> {
+    pub(super) fn local_score(&self) -> Option<Evidence> {
         let mut positions = self.changed;
         let mut evidence = Evidence::default();
         while positions != 0 {
             let i = positions.trailing_zeros() as usize;
             positions &= positions - 1;
             // 不从统计偏好猜测指代或性别。
-            let pronoun = |v| ['他' as u16, '她' as u16, '它' as u16].contains(&v);
-            if pronoun(self.left[i]) && pronoun(self.right[i]) {
+            if super::is_pronoun(self.left[i]) && super::is_pronoun(self.right[i]) {
                 return None;
             }
             let a = MODEL.ids(&self.left[..self.len], i);
@@ -164,6 +163,59 @@ impl Table {
     ) -> Option<f32> {
         let pair = Difference::new(left, right, 3)?;
         let local = pair.local_score()?;
+        let mut features =
+            Comparison::new(&pair, index.colloc.as_ref(), [left, right], prior, rank);
+        pair.visit(self, |i, j, words| features.add(i, j, words));
+        Some(features.finish(&local))
+    }
+}
+
+impl Evidence {
+    pub(super) fn reversed(&self) -> Self {
+        Self {
+            before: self.after,
+            after: self.before,
+            delta: self.delta.map(|v| -v),
+        }
+    }
+}
+
+// 复核同一对词时，1–4 字搭配只查一次。保持旧模型逐行累加的顺序。
+pub(super) struct Comparison {
+    x: [f32; 64],
+    first: usize,
+    last: usize,
+    n: usize,
+}
+impl Comparison {
+    pub(super) fn new(
+        pair: &Difference,
+        colloc: Option<&super::super::colloc::Table>,
+        [left, right]: [&str; 2],
+        prior: f32,
+        rank: usize,
+    ) -> Self {
+        Self::with_grammar(pair, Self::grammar(colloc, left, right), prior, rank)
+    }
+    pub(super) fn grammar(
+        colloc: Option<&super::super::colloc::Table>,
+        left: &str,
+        right: &str,
+    ) -> [f32; 3] {
+        colloc.map_or([0.; 3], |table| {
+            [
+                table.grammar_delta(right, left).unwrap_or_default(),
+                table.tail(left),
+                table.tail(right),
+            ]
+        })
+    }
+    pub(super) fn with_grammar(
+        pair: &Difference,
+        grammar: [f32; 3],
+        prior: f32,
+        rank: usize,
+    ) -> Self {
         let first = pair.changed.trailing_zeros() as usize;
         let last = 63 - pair.changed.leading_zeros() as usize;
         let n = pair.len;
@@ -178,43 +230,44 @@ impl Table {
         x[7] = (n - last - 1) as f32 / 5.;
         x[8] = f32::from(first == 0);
         x[9] = f32::from(last + 1 == n);
-        if let Some(table) = index.colloc.as_ref() {
-            x[10] = table.grammar_delta(right, left).unwrap_or_default() / 5.;
-            x[11] = table.tail(left) / 5.;
-            x[12] = table.tail(right) / 5.;
-        }
+        x[10..13].copy_from_slice(&grammar.map(|v| v / 5.));
         // 字序统计沿用原表的 1/8、1/4 量化单位，保留两侧的分数、命中数和极值。
-        pair.visit(self, |i, j, words| {
-            for (side, w) in words.into_iter().enumerate() {
-                let a = f32::from((w >> 12) as i8) / 8.;
-                let b = if i == 0 {
-                    f32::from(((w >> 4) as i8) >> 2) / 4.
-                } else {
-                    0.
-                };
-                let c = if j + 1 == n {
-                    f32::from(((w << 2) as i8) >> 2) / 4.
-                } else {
-                    0.
-                };
-                let off = 16 + 24 * side + 6 * (j - i);
-                x[off] += a / 14.;
-                x[off + 1] += b / 7.;
-                x[off + 2] += c / 7.;
-                x[off + 3] += f32::from(w & 0xfffff != 0) / 6.;
-                x[off + 4] = x[off + 4].max(a / 8.);
-                x[off + 5] = x[off + 5].min(a / 8.);
-                let sign = if side == 0 { -1. } else { 1. };
-                x[13] += sign * (a + b + c) / 20.;
-                if i < first {
-                    x[14] += sign * a / 14.;
-                }
-                if j > last {
-                    x[15] += sign * a / 14.;
-                }
+        Self { x, first, last, n }
+    }
+    pub(super) fn add(&mut self, i: usize, j: usize, words: [u32; 2]) {
+        let (first, last, n) = (self.first, self.last, self.n);
+        let x = &mut self.x;
+        for (side, w) in words.into_iter().enumerate() {
+            let a = f32::from((w >> 12) as i8) / 8.;
+            let b = if i == 0 {
+                f32::from(((w >> 4) as i8) >> 2) / 4.
+            } else {
+                0.
+            };
+            let c = if j + 1 == n {
+                f32::from(((w << 2) as i8) >> 2) / 4.
+            } else {
+                0.
+            };
+            let off = 16 + 24 * side + 6 * (j - i);
+            x[off] += a / 14.;
+            x[off + 1] += b / 7.;
+            x[off + 2] += c / 7.;
+            x[off + 3] += f32::from(w & 0xfffff != 0) / 6.;
+            x[off + 4] = x[off + 4].max(a / 8.);
+            x[off + 5] = x[off + 5].min(a / 8.);
+            let sign = if side == 0 { -1. } else { 1. };
+            x[13] += sign * (a + b + c) / 20.;
+            if i < first {
+                x[14] += sign * a / 14.;
             }
-        });
-        Some(MODEL.classify(&x.map(|v| v.clamp(-1., 1.)), &local))
+            if j > last {
+                x[15] += sign * a / 14.;
+            }
+        }
+    }
+    pub(super) fn finish(self, local: &Evidence) -> f32 {
+        MODEL.classify(&self.x.map(|v| v.clamp(-1., 1.)), local)
     }
 }
 

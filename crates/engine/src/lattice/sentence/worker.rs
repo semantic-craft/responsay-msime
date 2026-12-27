@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 // 仅在启动和退出时计数。卸载实验必须区分“前台已断开”和“模型已释放”。
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+// 生命周期计数由整个进程共享。只隔离启动真实工作线程的测试，
+// 保留各自的并发输入、取消、回调阻塞和卸载断言。
+#[cfg(test)]
+pub(super) static WORKER_TEST: Mutex<()> = Mutex::new(());
 struct Lifetime;
 impl Drop for Lifetime {
     fn drop(&mut self) {
@@ -234,7 +239,7 @@ impl ContextWorker {
                                 &control.mailbox,
                                 output_flag,
                                 &control.stop,
-                                true,
+                                snapshot.as_deref(),
                                 deadline,
                             ) {
                                 stats.current_ready += 1;
@@ -299,7 +304,7 @@ impl ContextWorker {
                             &control.mailbox,
                             output_flag,
                             &control.stop,
-                            false,
+                            snapshot.as_deref(),
                             None,
                         ) {
                             stats.current_ready += 1;
@@ -424,14 +429,14 @@ fn deliver(
     shared: &Mutex<Mailbox>,
     output_flag: &OutputFlag,
     stopping: &AtomicBool,
-    stream: bool,
+    index: Option<&SentenceIndex>,
     deadline: Option<Instant>,
 ) -> bool {
     let live = || !stopping.load(Ordering::Acquire) && deadline.is_none_or(|d| Instant::now() < d);
     if !live() || !job.current() {
         return false;
     }
-    job.prepare_current(stream);
+    job.prepare_current(index, deadline);
     if !live() || !job.current() {
         return false;
     }
@@ -461,6 +466,7 @@ mod tests {
 
     #[test]
     fn mobile_reset_releases_worker_after_blocked_callback() {
+        let _scope = WORKER_TEST.lock().unwrap();
         use std::sync::mpsc;
         struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
         impl CandidateScorer for Blocked {
@@ -486,6 +492,7 @@ mod tests {
         let worker =
             ContextWorker::incremental(Box::new(Blocked(start, wait)), data.clone()).unwrap();
         let shared = Arc::downgrade(&worker.shared);
+        assert_eq!(ContextWorker::live_count(), 1);
         let mut session = SentenceSession::shared(data, Some(&worker)).unwrap();
         worker.reset(&mut session);
         started.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -498,7 +505,7 @@ mod tests {
         drop(worker);
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while shared.strong_count() != 0 {
+        while shared.strong_count() != 0 || ContextWorker::live_count() != 0 {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
@@ -506,6 +513,7 @@ mod tests {
 
     #[test]
     fn continued_typing_never_accepts_the_settlement_slot() {
+        let _scope = WORKER_TEST.lock().unwrap();
         use crate::lattice::sentence::tests::PrefixModel;
         let index = index().with_history();
         let target = "我市来";

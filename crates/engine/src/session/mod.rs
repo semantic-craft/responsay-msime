@@ -1158,6 +1158,12 @@ impl Session {
         self.input.set_sentence_scorer(scorer);
     }
 
+    /// 允许移动端的只读全拼会话暂存少量未展开的基础词典页。默认关闭。
+    /// 每次查询检查 RESPONSAY_NO_MOBILE_PREFIX_CACHE，值为 1 时停用并清空额外缓存。
+    pub fn set_mobile_prefix_cache(&mut self, enabled: bool) {
+        self.input.engine.set_mobile_prefix_cache(enabled);
+    }
+
     pub fn set_sentence_pool(&mut self, paths: usize) {
         self.input.set_sentence_pool(paths);
     }

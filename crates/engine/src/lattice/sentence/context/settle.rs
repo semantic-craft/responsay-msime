@@ -101,7 +101,7 @@ impl SentenceSession<'_> {
             return None;
         }
         job.revision = revision;
-        job.prepare(true, false);
+        job.prepare(Some(&self.decoder.index), false, request.deadline);
         if !job.choices.iter().any(|c| c.text == *settle.displayed) {
             return None;
         }
@@ -230,6 +230,7 @@ mod tests {
                 prior: 0.,
                 synthetic: false,
                 previewed: false,
+                compact: false,
                 unchecked: None,
             })
             .collect();

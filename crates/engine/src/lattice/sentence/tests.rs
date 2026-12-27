@@ -476,6 +476,7 @@ fn bad_scores_leave_the_snapshot_and_alignment_untouched() {
 
 #[test]
 fn background_inference_never_owns_the_input_lock() {
+    let _scope = super::worker::WORKER_TEST.lock().unwrap();
     use std::sync::mpsc;
     use std::time::Duration;
     struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>, mpsc::Sender<()>);
@@ -1433,6 +1434,7 @@ fn two_key_forecast_survives_coalescing_but_never_a_replacement_or_new_context()
 
 #[test]
 fn stress_concurrent_typing_backspace_cancel_storm_and_64_syllable_boundary() {
+    let _scope = super::worker::WORKER_TEST.lock().unwrap();
     use super::ContextWorker;
     use std::sync::Arc;
 

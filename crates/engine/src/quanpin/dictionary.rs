@@ -84,6 +84,7 @@ use super::typo_edges::{
 #[cfg(test)]
 mod marking_buffer_tests;
 
+mod mobile_prefix_pages;
 mod page_copy;
 mod path_page;
 
@@ -281,6 +282,7 @@ pub struct QuanpinDictionary {
     personal_scored_keys: HashSet<String>,
     /// 每条切分的词典页，完整展开页保留原来的拥有型表示。
     cache: FifoCache<String, PathPage>,
+    mobile_prefix_pages: Option<Box<mobile_prefix_pages::MobilePrefixPages>>,
     /// Whole answers per series key, including online rows.
     series_cache: FifoCache<String, Vec<WordItem>>,
     segmentation_cache: FifoCache<String, Vec<String>>,
@@ -419,6 +421,7 @@ impl QuanpinDictionary {
             personal_version,
             personal_scored_keys: HashSet::new(),
             cache: FifoCache::new(CACHE_CAPACITY / scale),
+            mobile_prefix_pages: None,
             series_cache: FifoCache::new(CACHE_CAPACITY / scale),
             segmentation_cache: FifoCache::new(CACHE_CAPACITY / scale),
             resolution_cache: FifoCache::new(CACHE_CAPACITY / scale),
@@ -555,6 +558,7 @@ impl QuanpinDictionary {
         if !self.database.has_mmap() {
             return;
         }
+        self.mobile_prefix_pages = None;
         self.cache = FifoCache::new(128);
         self.series_cache = FifoCache::new(32);
         self.segmentation_cache = FifoCache::new(64);
@@ -610,6 +614,7 @@ impl QuanpinDictionary {
             personal_version,
             personal_scored_keys: HashSet::new(),
             cache: FifoCache::new(if lean { 16 } else { 64 }),
+            mobile_prefix_pages: None,
             series_cache: FifoCache::new(if lean { 4 } else { 16 }),
             segmentation_cache: FifoCache::new(if lean { 32 } else { 64 }),
             resolution_cache: FifoCache::new(64),
@@ -1435,6 +1440,9 @@ impl QuanpinDictionary {
             return;
         }
         self.sentence_alternatives = enabled;
+        if let Some(pages) = self.mobile_prefix_pages.as_mut() {
+            pages.clear();
+        }
         // The cached lists were assembled under the previous answer.
         self.cache.clear();
         self.series_cache.clear();
@@ -1619,6 +1627,14 @@ impl QuanpinDictionary {
         )
     }
 
+    pub(crate) fn set_mobile_prefix_cache(&mut self, enabled: bool) {
+        if enabled && self.read_only && self.database.has_mmap() {
+            self.mobile_prefix_pages.get_or_insert_with(Box::default);
+        } else {
+            self.mobile_prefix_pages = None;
+        }
+    }
+
     /// Clears everything except the resolution memo (QD:1400-1407).
     pub fn reset_cache(&mut self) {
         self.cache_generation = self.cache_generation.wrapping_add(1);
@@ -1642,6 +1658,9 @@ impl QuanpinDictionary {
     }
 
     fn clear_row_caches(&mut self) {
+        if let Some(pages) = self.mobile_prefix_pages.as_mut() {
+            pages.clear();
+        }
         // 整句是从这些行解出来的。
         self.sentence_decode_cache.clear();
         self.clear_beam_prefixes();
@@ -1753,6 +1772,9 @@ impl QuanpinDictionary {
         prepare: impl FnOnce(&mut Self),
         project: impl FnOnce(Cow<'_, [WordItem]>, bool) -> P,
     ) -> Vec<WordItem> {
+        if let Some(pages) = self.mobile_prefix_pages.as_mut() {
+            pages.begin(self.database.data_version());
+        }
         if raw.is_empty() || (!self.database.has_mmap() && cancellation::cancelled()) {
             return project(Cow::Owned(Vec::new()), false).into().selected();
         }
@@ -3211,11 +3233,34 @@ impl QuanpinDictionary {
         segmentation: &str,
         segments: &[String],
     ) -> Vec<WordItem> {
+        // 只复用未展开的基础词典行。命中也按原顺序写入两槽 FIFO，
+        // 单字母展开页的淘汰时机不变，整句与纠错仍按本次输入计算。
+        let share = self
+            .mobile_prefix_pages
+            .as_ref()
+            .is_some_and(|pages| pages.accepts(cache_key, segmentation));
+        if share {
+            if let Some(rows) = self
+                .mobile_prefix_pages
+                .as_ref()
+                .and_then(|p| p.get(cache_key))
+            {
+                self.cache.insert(cache_key.to_owned(), rows.clone().into());
+                return rows.clone();
+            }
+        }
         let result = self.query_database(segments, segmentation);
-        self.cache.insert(
-            cache_key.to_owned(),
-            PathPage::from_dictionary(cache_key, &result),
-        );
+        let page = if share
+            && self
+                .mobile_prefix_pages
+                .as_mut()
+                .is_some_and(|p| p.insert(cache_key, &result))
+        {
+            result.clone().into()
+        } else {
+            PathPage::from_dictionary(cache_key, &result)
+        };
+        self.cache.insert(cache_key.to_owned(), page);
         result
     }
 
@@ -3231,26 +3276,38 @@ impl QuanpinDictionary {
             let key_bytes = [1, segments[0].as_bytes()[0]];
             let key = std::str::from_utf8(&key_bytes).expect("单字节音节与缓存前缀必须是 ASCII");
             if let Some(rows) = self.segment_row_cache.get_ref_by(key) {
-                return matched_items(rows.iter().cloned(), matched_code);
+                return self.mobile_matched_items(rows.iter().cloned(), matched_code);
             }
             let rows = self
                 .database
                 .query_initial(&segments[0], INITIAL_CANDIDATE_LIMIT);
             self.segment_row_cache
                 .insert(format!("\u{1}{}", segments[0]), rows.clone());
-            return matched_items(rows, matched_code);
+            return self.mobile_matched_items(rows, matched_code);
         }
         // 音节已在 `resolve_segments` 规范化一次，直接使用标准键查找。
         let code = segmentation.is_empty().then(|| join_segments(segments));
         let key = code.as_deref().unwrap_or(segmentation);
         if let Some(rows) = self.segment_row_cache.get_ref_by(key) {
-            return matched_items(rows.iter().cloned(), key);
+            return self.mobile_matched_items(rows.iter().cloned(), key);
         }
         let rows =
             self.database
                 .query_segments_keyed_flat(segments, UNLIMITED_ROWS, QuerySource::Quanpin);
         self.segment_row_cache.insert(key.to_owned(), rows.clone());
-        matched_items(rows, key)
+        self.mobile_matched_items(rows, key)
+    }
+
+    fn mobile_matched_items(
+        &self,
+        rows: impl IntoIterator<Item = DictRow>,
+        code: &str,
+    ) -> Vec<WordItem> {
+        if self.mobile_prefix_pages.as_ref().is_some_and(|p| p.active) {
+            mobile_prefix_pages::shared_items(rows, code)
+        } else {
+            matched_items(rows, code)
+        }
     }
 
     /// 显式和自动切分共用一次别名规范化，进入查询管线的音节保持标准拼写（QD:767-775）。

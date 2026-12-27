@@ -20,6 +20,7 @@ const DIGEST_LEN: usize = 32;
 const MIN_BYTES: usize = HEADER_LEN + DIGEST_LEN;
 const MAX_BYTES: usize = 64 << 20;
 
+#[derive(Clone)]
 pub(super) struct Table {
     image: Arc<Mmap>,
     pub(super) links: bool,

@@ -104,6 +104,15 @@ fn build(
     }
 }
 
+/// 移动端按已有后台截止时间补查同音词。所有模式都保留原来的前台候选和提交路径。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LocalRecall {
+    /// 每个读音只查一个双音节位置。
+    Single,
+    /// 后台还有余量时，可另查一个位置。
+    Adaptive,
+}
+
 /// 词库和语言模型只在初始化时打开，可供多个输入序列复用。
 pub struct SentenceIndex {
     directory: std::path::PathBuf,
@@ -113,6 +122,7 @@ pub struct SentenceIndex {
     predict_path: bool,
     single_key_priority: bool,
     mobile_recall: bool,
+    local_recall: Option<LocalRecall>,
     standalone_distill: bool,
     capture: bool,
     structural: bool,
@@ -351,6 +361,13 @@ impl SentenceIndex {
         self
     }
 
+    /// 只用于已开启移动精排与字序表的流式语义会话，不增加空格等待时间。
+    /// 可用 RESPONSAY_NO_LOCAL_RECALL=1 动态恢复原候选预算。
+    pub fn with_local_recall(mut self, policy: LocalRecall) -> Self {
+        self.local_recall = Some(policy);
+        self
+    }
+
     /// 仅给无法启动语义工作线程的移动会话开启同音精排。复用已挂载的字序表，
     /// 不扩大纠错搜索、不挂载语义权重，也不改变主动关闭精排的普通会话。
     pub fn with_mobile_distill(mut self) -> Self {
@@ -499,6 +516,7 @@ impl SentenceIndex {
             predict_path: false,
             single_key_priority: false,
             mobile_recall: false,
+            local_recall: None,
             standalone_distill: false,
             capture: false,
             structural: false,
