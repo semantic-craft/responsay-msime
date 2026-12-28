@@ -240,6 +240,10 @@ impl QuanpinEngine {
         dictionary.convert_pinned(syllables, pins)
     }
 
+    pub(crate) fn set_mobile_prefix_cache(&mut self, enabled: bool) {
+        self.dictionary.set_mobile_prefix_cache(enabled);
+    }
+
     pub fn reset_cache(&mut self) {
         self.dictionary.reset_cache()
     }

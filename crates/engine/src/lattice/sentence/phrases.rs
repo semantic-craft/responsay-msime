@@ -1,6 +1,7 @@
 //! 只读的字序与句界统计。按完整键精确比较，同一散列桶内的词不能互相借分。
 //! 所有分数已在构建时平滑并量化。输入时只增加末字引入的 1–4 字窗口。
 mod distill;
+pub(super) mod focus;
 mod fusion;
 mod recall;
 
@@ -22,6 +23,21 @@ const SINGLE: usize = 8;
 const BUCKET: usize = SINGLE + 4 * 0x5201;
 const RECORD: usize = BUCKET + 4 * 65537;
 
+// 即时学生和后台整句补查共享同一套指代判断。
+pub(super) fn pronoun_code(ch: char) -> u8 {
+    match ch {
+        '他' => 1,
+        '她' => 2,
+        '它' => 3,
+        _ => 0,
+    }
+}
+
+pub(super) fn is_pronoun(unit: u16) -> bool {
+    char::from_u32(unit.into()).is_some_and(|c| pronoun_code(c) != 0)
+}
+
+#[derive(Clone)]
 pub(super) struct Table {
     data: Arc<Mmap>,
     pub(super) sounds: bool,

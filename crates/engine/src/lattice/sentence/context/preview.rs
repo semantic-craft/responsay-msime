@@ -411,7 +411,7 @@ mod tests {
                     usize::from(active)
                 );
                 assert!(!job.alternatives().take(3).any(|s| s == new));
-                job.prepare_current(true);
+                job.prepare_current(Some(&data), None);
                 assert_eq!(job.choices.len(), 3);
                 assert_eq!(job.choices[0].text, old);
                 assert_eq!(job.alternatives().any(|s| s == new), active);
@@ -501,6 +501,7 @@ mod arbitration_tests {
             bonus: 0.,
             synthetic: true,
             previewed: false,
+            compact: false,
             unchecked: None,
         };
         let term = 0b11100;
@@ -526,6 +527,7 @@ mod arbitration_tests {
                 prior: 0.,
                 synthetic: false,
                 previewed: i == 1,
+                compact: false,
                 unchecked: None,
             })
             .collect();
@@ -536,6 +538,9 @@ mod arbitration_tests {
             anchors: 0,
             protected: 0,
             literal: false,
+            ends: 0,
+            added: 0,
+            check: None,
             expanded: false,
             revision: Arc::new(()),
             preceding: Arc::from(""),

@@ -799,6 +799,10 @@ impl ImeSession {
         })
     }
 
+    pub(crate) fn set_mobile_prefix_cache(&mut self, enabled: bool) {
+        self.registry.set_mobile_prefix_cache(enabled);
+    }
+
     /// 全拼词典里每个键（以 `'` 连接的完整音节）最好那一行的权重，供滑行输入使用。
     pub fn quanpin_best_weights(&self, keys: &[String]) -> HashMap<String, i64> {
         self.registry.quanpin_best_weights(keys)
