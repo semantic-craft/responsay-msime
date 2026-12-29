@@ -5,8 +5,12 @@ use std::fs::{File, Metadata};
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_CACHED_ASSETS: usize = 16;
+// 参照 racy-git 防护：仅当文件 mtime/ctime 均早于当前时间至少 50ms（远宽于 Linux/Android 粗粒度时钟刻度）
+// 才允许入印记缓存，彻底堵死同刻度原地覆写绕过 SHA-256 的窗口。
+const STAMP_SETTLE_MARGIN: Duration = Duration::from_millis(50);
 
 /// 计算字节切片的 SHA-256 摘要；Apple 平台优先走系统 CommonCrypto（ARMv8 硬件 SHA2 指令）。
 #[allow(unsafe_code)]
@@ -78,13 +82,38 @@ impl AssetStamp {
     }
 
     fn is_cacheable(&self) -> bool {
+        let now = SystemTime::now();
         #[cfg(unix)]
         {
-            true
+            fn unix_time(secs: i64, nsec: i64) -> Option<SystemTime> {
+                let nsec = u32::try_from(nsec).ok()?;
+                if nsec >= 1_000_000_000 {
+                    return None;
+                }
+                if secs >= 0 {
+                    UNIX_EPOCH.checked_add(Duration::new(secs as u64, nsec))
+                } else {
+                    None
+                }
+            }
+            let Some(mt) = unix_time(self.mtime, self.mtime_nsec) else {
+                return false;
+            };
+            let Some(ct) = unix_time(self.ctime, self.ctime_nsec) else {
+                return false;
+            };
+            let settled = |t: SystemTime| {
+                now.duration_since(t)
+                    .is_ok_and(|age| age >= STAMP_SETTLE_MARGIN)
+            };
+            settled(mt) && settled(ct)
         }
         #[cfg(not(unix))]
         {
-            self.modified.is_some()
+            self.modified.is_some_and(|mt| {
+                now.duration_since(mt)
+                    .is_ok_and(|age| age >= STAMP_SETTLE_MARGIN)
+            })
         }
     }
 }
@@ -505,6 +534,10 @@ mod tests {
         assert!(open_verified_mmap(&path, payload.len(), &digest, "bad").is_err());
     }
 
+    fn wait_stamp_settled() {
+        std::thread::sleep(STAMP_SETTLE_MARGIN + std::time::Duration::from_millis(15));
+    }
+
     #[test]
     fn verified_mmap_reuses_stamp_cache_after_drop_and_respects_rollback_switch() {
         let _lock = ENV_TEST_LOCK.lock().unwrap();
@@ -514,6 +547,7 @@ mod tests {
         let payload = b"fixed-digest-stamp-cache-payload-for-session-reopen";
         let digest: [u8; 32] = Sha256::digest(payload).into();
         std::fs::write(&path, payload).unwrap();
+        wait_stamp_settled();
         let stamp = AssetStamp::from_meta(&std::fs::metadata(&path).unwrap());
 
         reset_thread_counters();
@@ -545,22 +579,23 @@ mod tests {
     }
 
     #[test]
-    fn verified_mmap_stamp_cache_rejects_atomic_and_in_place_tampering() {
+    fn verified_mmap_stamp_cache_rejects_same_tick_atomic_and_in_place_tampering() {
         let _lock = ENV_TEST_LOCK.lock().unwrap();
         let _env = EnvGuard::set("RESPONSAY_NO_STAMP_CACHE", None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixed-tamper.bin");
         let payload = b"immutable-verified-asset-bytes-0123456789";
         let digest: [u8; 32] = Sha256::digest(payload).into();
-        std::fs::write(&path, payload).unwrap();
-
-        let first = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
-        drop(first);
-
-        // 原地覆写同长度篡改字节：等待越过粗粒度时间戳刻度，确认印记失效并严格拒绝。
-        std::thread::sleep(std::time::Duration::from_millis(15));
         let mut forged = *payload;
         forged[7] ^= 0x5a;
+
+        // 同刻度（racy-stat）测试：新写入文件不等待即打开、释放并原地覆写，
+        // 绝不能提前入印记缓存，必须重新核验并拒绝。
+        std::fs::write(&path, payload).unwrap();
+        reset_thread_counters();
+        let fresh = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        assert_eq!(counters(), (1, 0));
+        drop(fresh);
         {
             let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             file.write_all(&forged).unwrap();
@@ -568,9 +603,21 @@ mod tests {
         }
         assert!(open_verified_mmap(&path, payload.len(), &digest, "bad").is_err());
 
-        // 恢复合法内容后重新缓存，再验证原子替换篡改文件也被严格拒绝。
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // 文件落稳超过安全余量后入缓存；随后直接原地覆写（不 sleep）仍因时间戳变化严格拒绝。
         std::fs::write(&path, payload).unwrap();
+        wait_stamp_settled();
+        let settled = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        drop(settled);
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(&forged).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert!(open_verified_mmap(&path, payload.len(), &digest, "bad").is_err());
+
+        // 恢复合法内容落稳入缓存后，原子替换篡改文件也必须严格拒绝。
+        std::fs::write(&path, payload).unwrap();
+        wait_stamp_settled();
         let ok = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
         drop(ok);
 
@@ -593,6 +640,7 @@ mod tests {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         bytes.extend_from_slice(&digest);
         std::fs::write(&path, &bytes).unwrap();
+        wait_stamp_settled();
         let stamp = AssetStamp::from_meta(&std::fs::metadata(&path).unwrap());
 
         reset_thread_counters();
@@ -621,8 +669,7 @@ mod tests {
         assert_eq!(counters(), (2, 2));
         drop(fourth);
 
-        // 原地篡改正文（保持尾部旧摘要）必须返回 None。
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // 原地篡改正文（保持尾部旧摘要，无需 sleep）必须返回 None。
         let mut forged_body = bytes.clone();
         forged_body[magic.len() + 2] ^= 0xff;
         {
@@ -632,9 +679,9 @@ mod tests {
         }
         assert!(open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).is_none());
 
-        // 恢复合法文件并重新缓存，再验证原子替换伪造文件与篡改尾部摘要均被拒绝。
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // 恢复合法文件落稳入缓存，再验证原子替换伪造文件与篡改尾部摘要均被拒绝。
         std::fs::write(&path, &bytes).unwrap();
+        wait_stamp_settled();
         let restored = open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).unwrap();
         drop(restored);
 
@@ -659,6 +706,7 @@ mod tests {
         let path = dir.path().join("chunked.pack");
         let data: Vec<u8> = (0u8..=255).collect();
         std::fs::write(&path, &data).unwrap();
+        wait_stamp_settled();
         let chunks: [[u8; 32]; 4] = std::array::from_fn(|idx| {
             let start = idx * 64;
             Sha256::digest(&data[start..start + 64]).into()
@@ -714,9 +762,32 @@ mod tests {
         assert_eq!(counters(), (2, 2));
         drop(m4);
 
-        // 篡改分块后（原子替换与原地改写）均必须严格拒绝。
+        // 原地覆写篡改分块必须严格拒绝。
         let mut forged = data.clone();
         forged[64] ^= 0xff;
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(&forged).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert!(open_chunked_verified_mmap(
+            &path,
+            data.len(),
+            &full_tag,
+            None,
+            &chunks,
+            0b1111,
+            "bad"
+        )
+        .is_err());
+
+        // 恢复合法内容落稳入缓存后，原子替换篡改分块同样必须严格拒绝。
+        std::fs::write(&path, &data).unwrap();
+        wait_stamp_settled();
+        let ok =
+            open_chunked_verified_mmap(&path, data.len(), &full_tag, None, &chunks, 0b1111, "bad")
+                .unwrap();
+        drop(ok);
         let tmp = dir.path().join("chunked.pack.incoming");
         std::fs::write(&tmp, &forged).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
@@ -732,11 +803,16 @@ mod tests {
         .is_err());
 
         // 验证印记缓存受 MAX_CACHED_ASSETS 有界限制。
+        let mut cap_files = Vec::new();
         for i in 0..(MAX_CACHED_ASSETS + 4) {
             let p = dir.path().join(format!("cap-{i}.bin"));
             let body = format!("bounded-stamp-entry-{i:04}");
             let d: [u8; 32] = Sha256::digest(body.as_bytes()).into();
             std::fs::write(&p, body.as_bytes()).unwrap();
+            cap_files.push((p, body, d));
+        }
+        wait_stamp_settled();
+        for (p, body, d) in cap_files {
             let m = open_verified_mmap(&p, body.len(), &d, "bad").unwrap();
             drop(m);
         }
