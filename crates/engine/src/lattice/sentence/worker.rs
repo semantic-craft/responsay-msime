@@ -3,7 +3,7 @@ use super::advance::{Forecast, Request};
 use super::{ContextJob, ContextResult, SentenceIndex, SentenceSession};
 use crate::ordering::CandidateScorer;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle, Thread};
@@ -76,11 +76,19 @@ struct Control {
     reset: AtomicBool,
 }
 
+/// 动态读取 Android 工作线程提权回退开关；禁止缓存到静态变量。
+#[cfg(any(target_os = "android", test))]
+fn worker_priority_disabled() -> bool {
+    std::env::var_os("RESPONSAY_NO_WORKER_PRIORITY").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 #[derive(Default)]
 struct SharedState {
     // 独占 Apple Silicon 128B 一致性扇区，后台抢占邮箱互斥量时绝不使前台快路径缓存行失效。
     has_output: OutputFlag,
     control: Control,
+    // 后台语义线程的 Linux/Android 内核 TID（非 Android/Linux 或线程尚未记录时为 0），供宿主注册 ADPF。
+    worker_tid: AtomicI32,
 }
 
 /// 一个输入会话使用一个语义工作线程。卸载时不在按键线程等待计算完成。
@@ -95,6 +103,12 @@ impl ContextWorker {
     /// 实验进程内尚未释放模型的工作线程数。主线程不得轮询等待。
     pub fn live_count() -> usize {
         LIVE.load(Ordering::Acquire)
+    }
+
+    /// 返回后台语义工作线程的 Linux/Android 内核 TID（非 Android/Linux 或尚未就绪时返回 `None`）。
+    pub fn worker_tid(&self) -> Option<i32> {
+        let tid = self.shared.worker_tid.load(Ordering::Acquire);
+        (tid > 0).then_some(tid)
     }
 
     pub(super) fn uses_index(&self, index: &SentenceIndex) -> bool {
@@ -126,6 +140,25 @@ impl ContextWorker {
         let handle = thread::Builder::new()
             .name("sentence-context".into())
             .spawn(move || {
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                #[allow(unsafe_code)]
+                {
+                    // 记录 Linux/Android 内核线程 ID，供宿主将其注册进 Android ADPF 性能提示会话。
+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+                    if tid > 0 {
+                        worker_shared.worker_tid.store(tid, Ordering::Release);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                #[allow(unsafe_code)]
+                {
+                    if !worker_priority_disabled() {
+                        // 对齐 Apple 端 QOS_CLASS_USER_INITIATED，避免 Android 将 8M 神经整句线程压到受限小核。
+                        unsafe {
+                            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -8);
+                        }
+                    }
+                }
                 #[cfg(target_vendor = "apple")]
                 #[allow(unsafe_code)]
                 {
@@ -317,6 +350,14 @@ impl ContextWorker {
                 stats.replaced = control.mailbox.lock().unwrap().replaced;
                 stats
             })?;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            // 等待新线程写入首条 gettid（通常数微秒），避免宿主启动后立即查询 worker_tid 偶发落空。
+            let deadline = Instant::now() + Duration::from_millis(20);
+            while shared.worker_tid.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+        }
         Ok(Self {
             shared,
             thread: handle.thread().clone(),
@@ -646,5 +687,88 @@ mod tests {
             assert!(!worker.poll_ready(&mut session));
         }
         worker.shutdown().unwrap();
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn worker_tid_reports_platform_value_and_filters_non_positive_tids() {
+        let _scope = WORKER_TEST.lock().unwrap();
+        use crate::lattice::sentence::tests::PrefixModel;
+        let worker = ContextWorker::start(Box::new(PrefixModel {
+            calls: 0,
+            target: "",
+        }))
+        .unwrap();
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        assert!(worker.worker_tid().is_some_and(|tid| tid > 0));
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        assert_eq!(worker.worker_tid(), None);
+
+        // 验证 worker_tid 对正数与非正数原子值的边界过滤。
+        let saved = worker.shared.worker_tid.load(Ordering::Acquire);
+        worker.shared.worker_tid.store(0, Ordering::Release);
+        assert_eq!(worker.worker_tid(), None);
+        worker.shared.worker_tid.store(-1, Ordering::Release);
+        assert_eq!(worker.worker_tid(), None);
+        worker.shared.worker_tid.store(4242, Ordering::Release);
+        assert_eq!(worker.worker_tid(), Some(4242));
+        worker.shared.worker_tid.store(saved, Ordering::Release);
+
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn worker_priority_rollback_switch_is_dynamic() {
+        let _scope = WORKER_TEST.lock().unwrap();
+        use crate::lattice::sentence::tests::PrefixModel;
+
+        let _guard = EnvGuard::set("RESPONSAY_NO_WORKER_PRIORITY", None);
+        assert!(!worker_priority_disabled());
+
+        std::env::set_var("RESPONSAY_NO_WORKER_PRIORITY", "1");
+        assert!(worker_priority_disabled());
+
+        // 开启回退开关后仍可正常启动与关闭后台线程。
+        let worker = ContextWorker::start(Box::new(PrefixModel {
+            calls: 0,
+            target: "",
+        }))
+        .unwrap();
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        assert!(worker.worker_tid().is_some_and(|tid| tid > 0));
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        assert_eq!(worker.worker_tid(), None);
+        worker.shutdown().unwrap();
+
+        // 动态改回与再次置 1，确认未冻结在静态变量中。
+        std::env::set_var("RESPONSAY_NO_WORKER_PRIORITY", "0");
+        assert!(!worker_priority_disabled());
+        std::env::set_var("RESPONSAY_NO_WORKER_PRIORITY", "1");
+        assert!(worker_priority_disabled());
     }
 }

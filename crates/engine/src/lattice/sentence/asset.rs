@@ -45,6 +45,10 @@ struct AssetStamp {
     mtime: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     #[cfg(not(unix))]
     modified: Option<std::time::SystemTime>,
 }
@@ -60,6 +64,8 @@ impl AssetStamp {
                 ino: meta.ino(),
                 mtime: meta.mtime(),
                 mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
             }
         }
         #[cfg(not(unix))]
@@ -68,6 +74,17 @@ impl AssetStamp {
                 len: meta.len(),
                 modified: meta.modified().ok(),
             }
+        }
+    }
+
+    fn is_cacheable(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            self.modified.is_some()
         }
     }
 }
@@ -79,6 +96,74 @@ struct CachedAsset {
 }
 
 static VERIFIED_ASSETS: OnceLock<Mutex<Vec<CachedAsset>>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StampKind {
+    Fixed,
+    Chunked,
+    SelfHashed,
+}
+
+struct VerifiedStamp {
+    stamp: AssetStamp,
+    kind: StampKind,
+    digest: [u8; 32],
+}
+
+// 进程内有界元数据印记缓存：当移动端因内存压力或隐私模式释放全部 Arc<Mmap> 后重开未变更资产时，
+// 配合映射后 metadata 二次核验跳过重复整包 SHA-256；支持通过 RESPONSAY_NO_STAMP_CACHE=1 动态回退。
+static VERIFIED_STAMPS: OnceLock<Mutex<Vec<VerifiedStamp>>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static FULL_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAMP_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn stamp_cache_disabled() -> bool {
+    std::env::var_os("RESPONSAY_NO_STAMP_CACHE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn lookup_verified_stamp(
+    stamp: &AssetStamp,
+    kind: StampKind,
+    expected: Option<&[u8; 32]>,
+) -> Option<[u8; 32]> {
+    if !stamp.is_cacheable() {
+        return None;
+    }
+    let mut guard = VERIFIED_STAMPS.get_or_init(Default::default).lock().ok()?;
+    let pos = guard.iter().position(|entry| {
+        &entry.stamp == stamp
+            && entry.kind == kind
+            && expected.is_none_or(|exp| &entry.digest == exp)
+    })?;
+    // 命中项移至队尾保持最近使用顺序，避免常驻资产被短期临时文件淘汰。
+    let digest = guard[pos].digest;
+    if pos + 1 < guard.len() {
+        let entry = guard.remove(pos);
+        guard.push(entry);
+    }
+    Some(digest)
+}
+
+fn insert_verified_stamp(stamp: AssetStamp, kind: StampKind, digest: [u8; 32]) {
+    if !stamp.is_cacheable() {
+        return;
+    }
+    let Ok(mut guard) = VERIFIED_STAMPS.get_or_init(Default::default).lock() else {
+        return;
+    };
+    guard.retain(|entry| !(entry.stamp == stamp && entry.kind == kind && entry.digest == digest));
+    if guard.len() >= MAX_CACHED_ASSETS {
+        guard.remove(0);
+    }
+    guard.push(VerifiedStamp {
+        stamp,
+        kind,
+        digest,
+    });
+}
 
 fn lookup_cached(stamp: &AssetStamp, expected: Option<&[u8; 32]>) -> Option<(Arc<Mmap>, [u8; 32])> {
     let mut guard = VERIFIED_ASSETS.get_or_init(Default::default).lock().ok()?;
@@ -129,13 +214,31 @@ pub fn open_verified_mmap(
     }
     // SAFETY: 只读应用或词包资源，由原子重命名替换，不在原地覆写；先核对长度和完整摘要再暴露。
     let map = unsafe { MmapOptions::new().len(expected_len).map(&file)? };
+    if !stamp_cache_disabled()
+        && lookup_verified_stamp(&stamp, StampKind::Fixed, Some(expected_sha256)).is_some()
+    {
+        let after = file.metadata()?;
+        if AssetStamp::from_meta(&after) == stamp && after.len() == expected_len as u64 {
+            #[cfg(test)]
+            STAMP_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            let shared = Arc::new(map);
+            insert_cached(stamp, *expected_sha256, &shared);
+            return Ok(shared);
+        }
+    }
+    #[cfg(test)]
+    FULL_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
     let actual = sha256_digest(&map);
     let after = file.metadata()?;
     if &actual != expected_sha256 || after.len() != expected_len as u64 {
         return Err(invalid());
     }
+    let after_stamp = AssetStamp::from_meta(&after);
     let shared = Arc::new(map);
-    insert_cached(AssetStamp::from_meta(&after), actual, &shared);
+    insert_cached(after_stamp.clone(), actual, &shared);
+    if !stamp_cache_disabled() && after_stamp == stamp {
+        insert_verified_stamp(after_stamp, StampKind::Fixed, actual);
+    }
     Ok(shared)
 }
 
@@ -173,6 +276,25 @@ pub(super) fn open_chunked_verified_mmap<const N: usize>(
     }
     // SAFETY: 只读词包仅通过原子替换更新；全部激活分块摘要与文件元数据复核通过前不返回映射。
     let map = unsafe { MmapOptions::new().len(expected_len).map(&file)? };
+    if !stamp_cache_disabled() {
+        let matched_tag = lookup_verified_stamp(&stamp, StampKind::Chunked, Some(cache_tag))
+            .or_else(|| {
+                superset_tag
+                    .and_then(|full| lookup_verified_stamp(&stamp, StampKind::Chunked, Some(full)))
+            });
+        if let Some(tag) = matched_tag {
+            let after = file.metadata()?;
+            if AssetStamp::from_meta(&after) == stamp && after.len() == expected_len as u64 {
+                #[cfg(test)]
+                STAMP_CACHE_HITS.with(|c| c.set(c.get() + 1));
+                let shared = Arc::new(map);
+                insert_cached(stamp, tag, &shared);
+                return Ok(shared);
+            }
+        }
+    }
+    #[cfg(test)]
+    FULL_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
     let chunk_size = expected_len / N;
     let mut active = [0usize; N];
     let mut count = 0usize;
@@ -220,8 +342,12 @@ pub(super) fn open_chunked_verified_mmap<const N: usize>(
     if !ok || after.len() != expected_len as u64 {
         return Err(invalid());
     }
+    let after_stamp = AssetStamp::from_meta(&after);
     let shared = Arc::new(map);
-    insert_cached(AssetStamp::from_meta(&after), *cache_tag, &shared);
+    insert_cached(after_stamp.clone(), *cache_tag, &shared);
+    if !stamp_cache_disabled() && after_stamp == stamp {
+        insert_verified_stamp(after_stamp, StampKind::Chunked, *cache_tag);
+    }
     Ok(shared)
 }
 
@@ -254,13 +380,33 @@ pub(super) fn open_self_hashed_mmap(
     if &map[..magic.len()] != magic {
         return None;
     }
+    if !stamp_cache_disabled() {
+        if let Some(cached_digest) = lookup_verified_stamp(&stamp, StampKind::SelfHashed, None) {
+            if map[end..] == cached_digest[..] {
+                let after = file.metadata().ok()?;
+                if AssetStamp::from_meta(&after) == stamp && after.len() == len as u64 {
+                    #[cfg(test)]
+                    STAMP_CACHE_HITS.with(|c| c.set(c.get() + 1));
+                    let shared = Arc::new(map);
+                    insert_cached(stamp, cached_digest, &shared);
+                    return Some(shared);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    FULL_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
     let digest = sha256_digest(&map[..end]);
     let after = file.metadata().ok()?;
     if digest[..] != map[end..] || after.len() != len as u64 {
         return None;
     }
+    let after_stamp = AssetStamp::from_meta(&after);
     let shared = Arc::new(map);
-    insert_cached(AssetStamp::from_meta(&after), digest, &shared);
+    insert_cached(after_stamp.clone(), digest, &shared);
+    if !stamp_cache_disabled() && after_stamp == stamp {
+        insert_verified_stamp(after_stamp, StampKind::SelfHashed, digest);
+    }
     Some(shared)
 }
 
@@ -286,6 +432,46 @@ pub(super) const fn decode_hex_32(hex: &[u8; 64]) -> [u8; 32] {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn reset_thread_counters() {
+        FULL_VERIFY_CALLS.with(|c| c.set(0));
+        STAMP_CACHE_HITS.with(|c| c.set(0));
+    }
+
+    fn counters() -> (usize, usize) {
+        (
+            FULL_VERIFY_CALLS.with(|c| c.get()),
+            STAMP_CACHE_HITS.with(|c| c.get()),
+        )
+    }
 
     #[test]
     fn hardware_sha256_matches_reference_across_block_boundaries() {
@@ -298,6 +484,8 @@ mod tests {
 
     #[test]
     fn verified_mmap_reuses_live_generation_and_rejects_tampered_replacement() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvGuard::set("RESPONSAY_NO_STAMP_CACHE", None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("asset.bin");
         let payload = b"clean-readonly-generation-payload";
@@ -315,5 +503,249 @@ mod tests {
         std::fs::write(&tmp, forged).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
         assert!(open_verified_mmap(&path, payload.len(), &digest, "bad").is_err());
+    }
+
+    #[test]
+    fn verified_mmap_reuses_stamp_cache_after_drop_and_respects_rollback_switch() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvGuard::set("RESPONSAY_NO_STAMP_CACHE", None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixed-stamp.bin");
+        let payload = b"fixed-digest-stamp-cache-payload-for-session-reopen";
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        std::fs::write(&path, payload).unwrap();
+        let stamp = AssetStamp::from_meta(&std::fs::metadata(&path).unwrap());
+
+        reset_thread_counters();
+        let first = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        assert_eq!(&first[..], payload);
+        assert_eq!(counters(), (1, 0));
+        drop(first);
+        // 确认所有活体 Arc<Mmap> 已释放，Weak 缓存失效。
+        assert!(lookup_cached(&stamp, Some(&digest)).is_none());
+
+        // 重开未变更文件应命中印记缓存，不重新执行完整 SHA-256。
+        let second = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        assert_eq!(&second[..], payload);
+        assert_eq!(counters(), (1, 1));
+        drop(second);
+
+        // 动态开启 RESPONSAY_NO_STAMP_CACHE=1 后必须退回完整 SHA-256 校验。
+        std::env::set_var("RESPONSAY_NO_STAMP_CACHE", "1");
+        let third = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        assert_eq!(&third[..], payload);
+        assert_eq!(counters(), (2, 1));
+        drop(third);
+
+        // 动态关闭回退开关后重新命中印记缓存，证明未冻结到静态变量。
+        std::env::remove_var("RESPONSAY_NO_STAMP_CACHE");
+        let fourth = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        assert_eq!(&fourth[..], payload);
+        assert_eq!(counters(), (2, 2));
+    }
+
+    #[test]
+    fn verified_mmap_stamp_cache_rejects_atomic_and_in_place_tampering() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvGuard::set("RESPONSAY_NO_STAMP_CACHE", None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixed-tamper.bin");
+        let payload = b"immutable-verified-asset-bytes-0123456789";
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        std::fs::write(&path, payload).unwrap();
+
+        let first = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        drop(first);
+
+        // 原地覆写同长度篡改字节：等待越过粗粒度时间戳刻度，确认印记失效并严格拒绝。
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut forged = *payload;
+        forged[7] ^= 0x5a;
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(&forged).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert!(open_verified_mmap(&path, payload.len(), &digest, "bad").is_err());
+
+        // 恢复合法内容后重新缓存，再验证原子替换篡改文件也被严格拒绝。
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&path, payload).unwrap();
+        let ok = open_verified_mmap(&path, payload.len(), &digest, "bad").unwrap();
+        drop(ok);
+
+        let tmp = dir.path().join("fixed-tamper.incoming");
+        std::fs::write(&tmp, forged).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(open_verified_mmap(&path, payload.len(), &digest, "bad").is_err());
+    }
+
+    #[test]
+    fn self_hashed_mmap_reuses_stamp_cache_respects_rollback_and_rejects_tampering() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvGuard::set("RESPONSAY_NO_STAMP_CACHE", None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sentence.idx");
+        let magic = b"SIDX";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(magic);
+        bytes.extend_from_slice(b"self-hashed-sentence-index-payload-v1");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        bytes.extend_from_slice(&digest);
+        std::fs::write(&path, &bytes).unwrap();
+        let stamp = AssetStamp::from_meta(&std::fs::metadata(&path).unwrap());
+
+        reset_thread_counters();
+        let first = open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).unwrap();
+        assert_eq!(&first[..], &bytes[..]);
+        assert_eq!(counters(), (1, 0));
+        drop(first);
+        assert!(lookup_cached(&stamp, None).is_none());
+
+        // 全部句柄释放后重开同一文件命中印记缓存。
+        let second = open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).unwrap();
+        assert_eq!(&second[..], &bytes[..]);
+        assert_eq!(counters(), (1, 1));
+        drop(second);
+
+        // 动态设置 RESPONSAY_NO_STAMP_CACHE=1 时必须回退到完整 SHA-256。
+        std::env::set_var("RESPONSAY_NO_STAMP_CACHE", "1");
+        let third = open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).unwrap();
+        assert_eq!(&third[..], &bytes[..]);
+        assert_eq!(counters(), (2, 1));
+        drop(third);
+
+        std::env::remove_var("RESPONSAY_NO_STAMP_CACHE");
+        let fourth = open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).unwrap();
+        assert_eq!(&fourth[..], &bytes[..]);
+        assert_eq!(counters(), (2, 2));
+        drop(fourth);
+
+        // 原地篡改正文（保持尾部旧摘要）必须返回 None。
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut forged_body = bytes.clone();
+        forged_body[magic.len() + 2] ^= 0xff;
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(&forged_body).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert!(open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).is_none());
+
+        // 恢复合法文件并重新缓存，再验证原子替换伪造文件与篡改尾部摘要均被拒绝。
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&path, &bytes).unwrap();
+        let restored = open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).unwrap();
+        drop(restored);
+
+        let tmp = dir.path().join("sentence.idx.incoming");
+        std::fs::write(&tmp, &forged_body).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).is_none());
+
+        let mut forged_tail = bytes.clone();
+        let last = forged_tail.len() - 1;
+        forged_tail[last] ^= 0x01;
+        std::fs::write(&tmp, &forged_tail).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(open_self_hashed_mmap(&path, magic.len() + 32, 4096, magic).is_none());
+    }
+
+    #[test]
+    fn chunked_mmap_stamp_cache_preserves_subset_superset_isolation_and_bounded_capacity() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvGuard::set("RESPONSAY_NO_STAMP_CACHE", None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunked.pack");
+        let data: Vec<u8> = (0u8..=255).collect();
+        std::fs::write(&path, &data).unwrap();
+        let chunks: [[u8; 32]; 4] = std::array::from_fn(|idx| {
+            let start = idx * 64;
+            Sha256::digest(&data[start..start + 64]).into()
+        });
+        let full_tag = [0xAA; 32];
+        let subset_tag = [0x55; 32];
+
+        reset_thread_counters();
+        // 先校验子集，释放句柄后再开子集命中缓存。
+        let m1 = open_chunked_verified_mmap(
+            &path,
+            data.len(),
+            &subset_tag,
+            Some(&full_tag),
+            &chunks,
+            0b0101,
+            "bad",
+        )
+        .unwrap();
+        assert_eq!(counters(), (1, 0));
+        drop(m1);
+        let m2 = open_chunked_verified_mmap(
+            &path,
+            data.len(),
+            &subset_tag,
+            Some(&full_tag),
+            &chunks,
+            0b0101,
+            "bad",
+        )
+        .unwrap();
+        assert_eq!(counters(), (1, 1));
+        drop(m2);
+
+        // 请求全集时不能借用子集缓存，必须重新核验全块。
+        let m3 =
+            open_chunked_verified_mmap(&path, data.len(), &full_tag, None, &chunks, 0b1111, "bad")
+                .unwrap();
+        assert_eq!(counters(), (2, 1));
+        drop(m3);
+
+        // 全集入表后，子集可通过 superset_tag 命中缓存。
+        let m4 = open_chunked_verified_mmap(
+            &path,
+            data.len(),
+            &subset_tag,
+            Some(&full_tag),
+            &chunks,
+            0b0101,
+            "bad",
+        )
+        .unwrap();
+        assert_eq!(counters(), (2, 2));
+        drop(m4);
+
+        // 篡改分块后（原子替换与原地改写）均必须严格拒绝。
+        let mut forged = data.clone();
+        forged[64] ^= 0xff;
+        let tmp = dir.path().join("chunked.pack.incoming");
+        std::fs::write(&tmp, &forged).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(open_chunked_verified_mmap(
+            &path,
+            data.len(),
+            &full_tag,
+            None,
+            &chunks,
+            0b1111,
+            "bad"
+        )
+        .is_err());
+
+        // 验证印记缓存受 MAX_CACHED_ASSETS 有界限制。
+        for i in 0..(MAX_CACHED_ASSETS + 4) {
+            let p = dir.path().join(format!("cap-{i}.bin"));
+            let body = format!("bounded-stamp-entry-{i:04}");
+            let d: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+            std::fs::write(&p, body.as_bytes()).unwrap();
+            let m = open_verified_mmap(&p, body.len(), &d, "bad").unwrap();
+            drop(m);
+        }
+        let cached_len = VERIFIED_STAMPS
+            .get()
+            .expect("stamp cache initialized")
+            .lock()
+            .unwrap()
+            .len();
+        assert!(cached_len <= MAX_CACHED_ASSETS);
     }
 }
